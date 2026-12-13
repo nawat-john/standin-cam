@@ -4,7 +4,7 @@
 
 *A phone camera that replaces you with a 3D avatar (VRM), placed where you stand in the picture. Runs entirely on the device.*
 
-**ลองใช้:** https://nawat-john.github.io/standin-cam/
+**ลองใช้:** https://nawatpim.com/standin-cam/
 
 ## รันเอง
 ต้องมี Node 24
