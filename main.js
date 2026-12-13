@@ -1,0 +1,196 @@
+// Camera -> detect.worker.js -> solver.js (pose) + camera.js (position) -> hold.js -> the avatar on screen.
+import * as THREE from 'three';
+import { FINGER_BONES, OneEuro, gaze, matchHands, solveHand, solvePose } from './solver.js';
+import { ViewFilter, anchorWeights, focal, fromView, ray, solvePosition, toView, viewFov } from './camera.js';
+import { Gate, Held, jumped } from './hold.js';
+import * as models from './models.js';
+
+const $ = id => document.getElementById(id), video = $('video'), say = t => { $('status').textContent = t; $('status').hidden = !t; };
+const FPS = 30, PIXELS = 1.5; // enough for a phone screen; more costs memory and heat
+for (const id of ['color', 'real', 'face', 'hand', 'fov', 'cutoff']) { // settings survive a restart
+  const el = $(id), k = el.type === 'checkbox' ? 'checked' : 'value', old = localStorage.getItem(id);
+  if (old !== null) el[k] = k === 'checked' ? old === 'true' : old;
+  el.addEventListener('input', () => { localStorage.setItem(id, el[k]); settings(); });
+}
+
+// ---- scene: empty, one colour ----
+const renderer = new THREE.WebGLRenderer({ canvas: $('view'), antialias: true, alpha: true }); renderer.setPixelRatio(Math.min(devicePixelRatio, PIXELS));
+$('view').addEventListener('webglcontextlost', () => location.reload()); // pictures are not kept in RAM, so start over
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1, .05, 60);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8888aa, 2)); const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(1, 2, 3); scene.add(sun);
+const frame = { w: 480, h: 640 }; let f = 1;
+function settings() {
+  const { clientWidth: w, clientHeight: h } = $('stage');
+  f = focal(Number($('fov').value), frame.w, frame.h); $('fovOut').textContent = $('fov').value;
+  renderer.setSize(w, h, false); camera.aspect = w / h; camera.fov = viewFov(f, frame.w, frame.h, w / h); camera.updateProjectionMatrix();
+  const real = $('real').checked, cam = $('cam'); cam.classList.toggle('full', real); document.body.insertBefore(cam, real ? $('stage') : $('status'));
+  $('stage').style.background = real ? 'none' : $('color').value;
+  Object.assign(bodyFilter, { minCutoff: Number($('cutoff').value) });
+}
+
+// ---- avatar ----
+const REST = { leftUpperArm: -1.2, rightUpperArm: 1.2 };
+const BONES = ['hips', 'spine', 'chest', 'neck', 'head', ...['left', 'right'].flatMap(s => ['UpperArm', 'LowerArm', 'Hand', 'UpperLeg', 'LowerLeg', 'Foot'].map(b => s + b)), ...FINGER_BONES];
+const ANCHORS = { 11: 'leftUpperArm', 12: 'rightUpperArm', 23: 'leftUpperLeg', 24: 'rightUpperLeg', 27: 'leftFoot', 28: 'rightFoot', 2: 'leftEye', 5: 'rightEye' };
+const FACE = { // VRM expression <- ARKit blendshape names
+  blinkLeft: b => b.eyeBlinkLeft, blinkRight: b => b.eyeBlinkRight, aa: b => Math.min(1, 1.5 * b.jawOpen),
+  ou: b => b.mouthPucker, oh: b => b.mouthFunnel, happy: b => (b.mouthSmileLeft + b.mouthSmileRight) / 2,
+  sad: b => (b.mouthFrownLeft + b.mouthFrownRight) / 2, ee: b => (b.mouthStretchLeft + b.mouthStretchRight) / 2,
+  brow_up: b => Math.max(b.browInnerUp, b.browOuterUpLeft, b.browOuterUpRight), brow_down: b => (b.browDownLeft + b.browDownRight) / 2,
+};
+const turnTo = (a, b, k) => a.slerp(b, k), slide = (a, b, k) => a.lerp(b, k), number = (a, b, k) => a + (b - a) * k;
+const held = { bones: {}, face: Object.fromEntries([...Object.keys(FACE), 'lookX', 'lookY'].map(n => [n, new Held(0, number)])), place: new Held(toView(new THREE.Vector3(0, -.8, -3)), slide) };
+for (const b of BONES) held.bones[b] = new Held(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), REST[b] ?? 0), turnTo);
+
+let vrm, fingerRest, old; // old: VRM 0.x, whose bones are turned 180 deg about y
+const turned = v => old ? v.set(-v.x, v.y, -v.z) : v, node = b => vrm.humanoid.getNormalizedBoneNode(b);
+async function wear(blob) {
+  if (vrm) { models.dispose(vrm); vrm = null; } // free the old one first: two at once may not fit
+  const next = await models.load(blob, renderer); old = next.meta?.metaVersion === '0'; vrm = next;
+  fingerRest = {}; // direction of every finger bone in the T-pose; a fingertip has no child bone, so it continues the one before
+  for (const b of FINGER_BONES) {
+    const tip = node(b)?.children.find(c => c.position.lengthSq() > 1e-8);
+    fingerRest[b] = tip ? turned(tip.position.clone().normalize()) : fingerRest[b.replace('Distal', /Thumb/.test(b) ? 'Proximal' : 'Intermediate')];
+  }
+  scene.add(vrm.scene); pose(); vrm.scene.updateMatrixWorld(true); vrm.springBoneManager?.setInitState(); vrm.springBoneManager?.reset();
+}
+function pose() {
+  for (const b of BONES) { const n = node(b), q = held.bones[b].value; if (n) old ? n.quaternion.set(-q.x, q.y, -q.z, q.w) : n.quaternion.copy(q); }
+  vrm.scene.position.copy(fromView(held.place.value));
+}
+
+// ---- one detection ----
+const bodyFilter = new OneEuro(), viewFilter = new ViewFilter(), handFilter = { left: new OneEuro(2, 1), right: new OneEuro(2, 1) };
+const gates = { body: new Gate(), left: new Gate(), right: new Gate(), face: new Gate() }, hand = {}; // hand[side] = {lm, roll}
+const forget = f => { f.x = f.dx = f.t = undefined; }; // whatever comes back must not be averaged with the old place
+let before = null, stats = { n: 0, took: 0, since: performance.now() };
+
+/** Where the avatar must stand so that its joints cover the person's. Uses the avatar's own joints, so its size does not matter. */
+function locate(rot, lm) {
+  const saved = BONES.map(b => node(b)?.quaternion.clone());
+  for (const b of BONES) { const n = node(b), q = rot[b] ?? held.bones[b].target ?? held.bones[b].value; if (n) old ? n.quaternion.set(-q.x, q.y, -q.z, q.w) : n.quaternion.copy(q); }
+  vrm.humanoid.normalizedHumanBonesRoot.updateWorldMatrix(true, true);
+  const w = anchorWeights(lm), points = Object.entries(ANCHORS).flatMap(([i, b]) => {
+    const n = node(b); return n && w[i] > 0 ? [{ P: n.getWorldPosition(new THREE.Vector3()).sub(vrm.scene.position), ...ray(lm[i], f, frame.w, frame.h), w: w[i] }] : [];
+  });
+  BONES.forEach((b, i) => saved[i] && node(b).quaternion.copy(saved[i]));
+  return solvePosition(points);
+}
+
+function detected({ pose: lm, world, face, hands, ms }) {
+  const t = ms / 1000; let trust, place;
+  if (lm && vrm) {
+    if (!gates.body.open) forget(bodyFilter);
+    const flat = bodyFilter.filter(world.flatMap(p => [p.x, p.y, p.z]), t);
+    const solved = solvePose(world.map((p, i) => ({ x: flat[3 * i], y: flat[3 * i + 1], z: flat[3 * i + 2], visibility: p.visibility })));
+    place = locate(solved.rot, lm);
+    if (place && before && jumped(place, before.place, t - before.t)) gates.body.see(false);
+    trust = gates.body.see(!!place); if (place) before = { place, t, lm };
+    if (trust === 'ok' || trust === 'back') {
+      if (trust === 'back') viewFilter.reset();
+      if (hands) { const found = matchHands(hands.image, lm); for (const s of ['left', 'right']) seeHand(s, hands.world[found[s]], t); }
+      for (const s of ['left', 'right']) wearHand(s, solved);
+      held.place.set(viewFilter.filter(toView(place), t), trust === 'back');
+      for (const b of BONES) if (solved.rot[b]) held.bones[b].set(solved.rot[b], trust === 'back' || solved.glide?.includes(b));
+    }
+  } else { trust = gates.body.see(false); before = null; }
+  if (face !== undefined) {
+    const g = gates.face.see(!!face);
+    if (g === 'ok' || g === 'back') {
+      const b = Object.fromEntries(face.map(x => [x.categoryName, x.score])), look = gaze(b);
+      for (const n in FACE) held.face[n].set(FACE[n](b), g === 'back');
+      held.face.lookX.set(THREE.MathUtils.clamp(look.x, -1, 1) * 90, g === 'back'); held.face.lookY.set(THREE.MathUtils.clamp(look.y, -1, 1) * 90, g === 'back');
+    } else if (g === 'lost') { held.face.blinkLeft.set(0); held.face.blinkRight.set(0); } // hold the look, but not closed eyes
+  }
+  return trust;
+}
+function seeHand(s, lm, t) {
+  const g = gates[s].see(!!lm); if (g === 'lost' || g === 'wait') { hand[s] && (hand[s].lm = null); return forget(handFilter[s]); }
+  const x = handFilter[s].filter(lm.flatMap(p => [p.x, p.y, p.z]), t);
+  hand[s] = { lm: Array.from({ length: 21 }, (_, i) => ({ x: x[3 * i], y: x[3 * i + 1], z: x[3 * i + 2] })), glide: g === 'back' };
+}
+/** Adds the fine hand to a body pose. Hands are looked at every other time, so the last one is used again; a lost hand keeps its shape and twist. */
+function wearHand(s, solved) {
+  const h = hand[s], arm = solved.rot[s + 'LowerArm']; if (!h || !arm) return;
+  if (h.lm) {
+    const plain = arm.clone(); solveHand(h.lm, s, solved, fingerRest); h.roll = plain.invert().multiply(solved.rot[s + 'LowerArm']);
+    if (h.glide) { (solved.glide ??= []).push(s + 'LowerArm', s + 'Hand', ...FINGER_BONES.filter(b => b.startsWith(s))); h.glide = false; }
+  } else { if (h.roll) arm.multiply(h.roll); delete solved.rot[s + 'Hand']; }
+}
+
+// ---- worker ----
+const worker = new Worker(new URL('./detect.worker.js', import.meta.url), { type: 'module' }); let busy = true, ready = false, lastMs = 0;
+const ctx = $('cam').getContext('2d');
+worker.onerror = e => say('ตัวจับภาพเปิดไม่ได้: ' + (e.message ?? ''));
+worker.onmessage = ({ data: d }) => {
+  busy = false; if (d.error) return say('จับภาพไม่ได้: ' + d.error); if (d.ready) { ready = true; return say(''); }
+  const trust = detected({ ...d, ms: lastMs }), c = $('cam');
+  if (c.width !== d.frame.width || c.height !== d.frame.height) { c.width = d.frame.width; c.height = d.frame.height; }
+  ctx.drawImage(d.frame, 0, 0); d.frame.close();
+  if (d.pose && !$('real').checked) { ctx.fillStyle = '#ffb454'; for (const p of d.pose) if (p.visibility > .5) ctx.fillRect(p.x * c.width - 5, p.y * c.height - 5, 10, 10); }
+  if (video.srcObject || video.src) say(trust !== 'lost' ? '' : gates.body.ever ? 'มองไม่เห็นตัวคน ค้างท่าไว้' : 'ยืนให้เห็นไหล่ทั้งสองข้างในภาพ');
+  stats.n++; stats.took += d.took; const s = (performance.now() - stats.since) / 1000;
+  if (s > 2) { $('stats').textContent = `จับภาพ ${(stats.n / s).toFixed(0)} ครั้ง/วินาที · ${(stats.took / stats.n).toFixed(0)} ms · วาด ${(stats.drawn / s).toFixed(0)} fps`; stats = { n: 0, took: 0, drawn: 0, since: performance.now() }; }
+};
+const choose = () => { worker.postMessage({ on: { face: $('face').checked, hand: $('hand').checked } }); if (!$('hand').checked) for (const s of ['left', 'right']) if (hand[s]) hand[s].lm = null; };
+async function look() {
+  if (busy || video.readyState < 2 || video.paused) return; busy = true;
+  const { videoWidth: w, videoHeight: h } = video; if (w !== frame.w || h !== frame.h) { Object.assign(frame, { w, h }); settings(); }
+  const bitmap = await createImageBitmap(video); lastMs = Math.max(performance.now(), lastMs + 1); worker.postMessage({ frame: bitmap, ms: lastMs }, [bitmap]);
+}
+
+// ---- drawing ----
+let last = 0;
+function step(dt) {
+  for (const h of [held.place, ...Object.values(held.bones), ...Object.values(held.face)]) h.update(dt);
+  pose(); for (const n in FACE) vrm.expressionManager?.setValue(n, held.face[n].value);
+  if (vrm.lookAt) { vrm.lookAt.yaw = held.face.lookX.value; vrm.lookAt.pitch = held.face.lookY.value; }
+  const d = Math.min(dt, .25), n = Math.max(1, Math.ceil(d * 60)); for (let i = 0; i < n; i++) vrm.update(d / n); // springs need short steps
+  renderer.render(scene, camera);
+}
+function loop(now) {
+  requestAnimationFrame(loop); if (now - last < 1000 / FPS - 4) return;
+  const dt = (now - last) / 1000; last = now; stats.drawn = (stats.drawn ?? 0) + 1; look(); if (vrm) step(dt);
+}
+
+// ---- buttons ----
+let facing = localStorage.getItem('facing') ?? 'user', wanted = false, awake;
+function stop() { for (const t of video.srcObject?.getTracks() ?? []) t.stop(); video.srcObject = null; }
+async function start() {
+  stop(); say('กำลังเปิดกล้อง…');
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } });
+    await video.play(); wanted = true; $('cam').hidden = false; if (!ready) say('กำลังเตรียมตัวจับภาพ ครั้งแรกใช้เวลาสักครู่…'); $('start').textContent = 'ปิดกล้อง';
+    for (const el of [$('stage'), $('cam')]) el.classList.toggle('mirror', facing === 'user');
+    awake = await navigator.wakeLock?.request('screen').catch(() => null);
+  } catch (e) { wanted = false; say(e.name === 'NotAllowedError' ? 'ยังไม่ได้อนุญาตให้ใช้กล้อง เปิดสิทธิ์กล้องแล้วลองอีกครั้ง' : 'เปิดกล้องไม่ได้: ' + e.message); }
+}
+$('start').onclick = () => { if (!wanted) return start(); wanted = false; stop(); awake?.release(); $('cam').hidden = true; $('start').textContent = 'เปิดกล้อง'; say(''); };
+$('flip').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; localStorage.setItem('facing', facing); if (wanted) start(); };
+document.addEventListener('visibilitychange', () => { if (wanted) document.hidden ? stop() : start(); }); // no camera while nobody looks
+$('more').onclick = () => $('sheet').showModal(); $('close').onclick = () => $('sheet').close();
+$('sheet').onclick = e => { if (e.target === $('sheet')) $('sheet').close(); };
+$('face').onchange = $('hand').onchange = choose;
+
+const STOCK = 'โมเดลตัวอย่าง';
+async function refresh() { $('model').replaceChildren(...[STOCK, ...await models.list()].map(n => new Option(n, n === STOCK ? '' : n))); $('model').value = localStorage.getItem('model') ?? ''; if ($('model').selectedIndex < 0) $('model').value = ''; $('delete').disabled = !$('model').value; }
+/** Puts on a model from the shelf; a broken one falls back to the sample. */
+async function use(name) {
+  say('กำลังเปิดโมเดล…');
+  try { await wear((name && await models.read(name)) || await (await fetch('./placeholder.vrm')).blob()); localStorage.setItem('model', name); say(''); }
+  catch (e) { if (!name) throw e; await use(''); say('เปิดโมเดลไม่ได้: ' + e.message); }
+  await refresh();
+}
+$('model').onchange = () => use($('model').value);
+$('delete').onclick = async () => { await models.remove($('model').value); await use(''); };
+$('file').onchange = async e => {
+  const file = e.target.files[0]; e.target.value = ''; if (!file) return; say('กำลังเปิดโมเดล…');
+  try { await wear(file); await models.save(file); localStorage.setItem('model', file.name); await refresh(); say(''); }
+  catch (err) { await use(localStorage.getItem('model') ?? ''); say('เปิดโมเดลไม่ได้: ' + err.message); }
+};
+
+new ResizeObserver(settings).observe($('stage')); settings(); choose();
+await use(localStorage.getItem('model') ?? '').catch(e => say('เปิดโมเดลไม่ได้: ' + e.message));
+requestAnimationFrame(loop);
+if (import.meta.env.DEV) window.app = { get before() { return before; }, get f() { return f; }, held, gates, camera, frame, node, renderer, video, get vrm() { return vrm; } }; // for check.mjs
+window.ready = true;

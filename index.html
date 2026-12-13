@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="th">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#20262e">
+<title>StandIn</title>
+<style>
+  :root { color-scheme: dark; --ink: #eef1f4; --panel: #20262eee; --line: #ffffff24; --go: #ffb454; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; overflow: hidden; font: 16px/1.5 system-ui, sans-serif; color: var(--ink); background: #20262e; }
+  #stage, #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #stage.mirror, #cam.mirror { transform: scaleX(-1); }
+  #cam { object-fit: cover; }
+  /* the small preview sits outside the stage; as a background it fills the stage */
+  #cam:not(.full) { position: absolute; top: calc(12px + env(safe-area-inset-top)); right: 12px; width: 96px; height: 128px; border-radius: 10px; border: 1px solid var(--line); background: #0006; }
+  #cam.full { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #cam[hidden] { display: none; }
+  #status { position: absolute; left: 12px; top: calc(12px + env(safe-area-inset-top)); margin: 0; max-width: calc(100% - 136px); padding: 4px 12px; border-radius: 10px; background: var(--panel); }
+  nav { position: absolute; inset: auto 0 0; display: flex; gap: 8px; padding: 12px 12px calc(12px + env(safe-area-inset-bottom)); }
+  button, select, .file { min-height: 48px; padding: 0 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: inherit; font: inherit; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+  #start { flex: 1; background: var(--go); color: #20262e; font-weight: 600; border: 0; }
+  :focus-visible, .file:focus-within { outline: 3px solid var(--go); outline-offset: 2px; }
+  dialog { width: min(100%, 480px); max-width: none; max-height: 80dvh; margin: auto auto 0; padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); border: 0; border-radius: 18px 18px 0 0; background: #20262e; color: inherit; }
+  dialog::backdrop { background: #0003; }
+  dialog h2 { margin: 16px 0 4px; font-size: 16px; } dialog h2:first-child { margin-top: 0; }
+  .row { display: flex; gap: 8px; align-items: center; min-height: 48px; } .row > :first-child { flex: 1; min-width: 0; }
+  label.row { cursor: pointer; } input[type=range] { width: 50%; accent-color: var(--go); } input[type=checkbox] { width: 24px; height: 24px; accent-color: var(--go); }
+  .file input { position: absolute; opacity: 0; width: 1px; height: 1px; } small { display: block; opacity: .75; }
+  #close { width: 100%; margin-top: 12px; }
+</style>
+<div id="stage"><canvas id="view" aria-label="โมเดล 3D"></canvas></div>
+<canvas id="cam" aria-label="ภาพจากกล้อง" hidden></canvas>
+<video id="video" muted playsinline hidden></video>
+<p id="status" role="status">กำลังเปิดโมเดล…</p>
+<nav>
+  <button id="start">เปิดกล้อง</button>
+  <button id="flip">สลับกล้อง</button>
+  <button id="more">ตั้งค่า</button>
+</nav>
+<dialog id="sheet" aria-label="ตั้งค่า">
+  <h2>โมเดล</h2>
+  <div class="row"><select id="model" aria-label="เลือกโมเดล"></select><button id="delete">ลบ</button></div>
+  <label class="file">เพิ่มไฟล์ .vrm<input type="file" id="file"></label>
+  <small>ไฟล์เก็บอยู่ในเครื่องนี้เท่านั้น</small>
+  <h2>ฉาก</h2>
+  <label class="row"><span>สีพื้นหลัง</span><input type="color" id="color" value="#3a4450"></label>
+  <label class="row"><span>แสดงภาพกล้องด้านหลัง<small>ไว้เช็กว่าโมเดลทับตัวคนพอดี</small></span><input type="checkbox" id="real"></label>
+  <h2>การจับภาพ</h2>
+  <label class="row"><span>จับสีหน้า</span><input type="checkbox" id="face" checked></label>
+  <label class="row"><span>จับนิ้วมือ<small>ปิดเพื่อประหยัด RAM</small></span><input type="checkbox" id="hand" checked></label>
+  <label class="row"><span>มุมเลนส์ <output id="fovOut"></output>°</span><input type="range" id="fov" min="40" max="110" value="67"></label>
+  <label class="row"><span>ความไว</span><input type="range" id="cutoff" min="0.2" max="4" step="0.1" value="1.2"></label>
+  <small id="stats"></small>
+  <button id="close">เสร็จ</button>
+</dialog>
+<script type="module" src="main.js"></script>
+</html>

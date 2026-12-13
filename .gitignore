@@ -1,0 +1,16 @@
+node_modules/
+dist/
+# downloaded by `npm run setup`
+public/models/
+public/wasm/
+# avatars are private: the publisher of avatar.vrm forbids sharing its model data
+*.vrm
+*.glb
+*.fbx
+*.blend
+!/public/placeholder.vrm
+# signing keys
+*.jks
+*.keystore
+.keys/
+.claude/settings.local.json
