@@ -8,6 +8,7 @@ import { Sensor, cameraTurn, phoneTurn } from './sensor.js';
 import { LensRun, lensFrom } from './lens.js';
 import { Reach, measureArms } from './reach.js';
 import { Detector, Plan, RULES } from './cleaner.js';
+import { faceOf } from './face.js';
 
 const PARENT = { spine: 'hips', chest: 'spine', neck: 'chest', head: 'neck' };
 for (const s of ['left', 'right']) Object.assign(PARENT, { [s + 'UpperArm']: 'chest', [s + 'LowerArm']: s + 'UpperArm', [s + 'Hand']: s + 'LowerArm',
@@ -250,6 +251,14 @@ for (const [side, k] of [['left', 1], ['right', -1]]) {
   }
   assert.ok(most < 6, `the arm does not snap: ${most.toFixed(1)} deg in one step`);
 }
+{ const eye = new Held(1, (a, b, k) => a + (b - a) * k); eye.set(1); for (let i = 0; i < 60; i++) eye.update(1 / 30); eye.set(0); for (let i = 0; i < 15; i++) eye.update(1 / 30); assert.ok(eye.value < .01, 'zero is a target too: shut eyes open again'); }
+
+// Face. An unknown model gets the standard expressions it has, a VRoid one its parts, a perfect-sync one the 52 values.
+const smiling = { eyeBlinkLeft: .7, eyeBlinkRight: .1, jawOpen: .2, mouthSmileLeft: .8, mouthSmileRight: .6, browDownLeft: .3, cheekPuff: .4 }, expr = names => Object.fromEntries(Object.entries(faceOf(names)).map(([n, f]) => [n, f(smiling)]));
+assert.deepEqual(Object.keys(expr(['happy', 'neutral', 'blinkLeft'])).sort(), ['blinkLeft', 'happy']); assert.ok(Math.abs(expr(['happy']).happy - .7) < 1e-9);
+{ const r = expr(['happy', 'smile', 'blinkLeft', 'blinkRight']); assert.ok(!('happy' in r) && r.blinkLeft === 1 && r.blinkRight === 0, 'a smile neither shuts the eyes nor hides a wink'); }
+{ const all = 'BrowDownLeft BrowDownRight BrowInnerUp BrowOuterUpLeft BrowOuterUpRight CheekPuff CheekSquintLeft CheekSquintRight EyeBlinkLeft EyeBlinkRight EyeSquintLeft EyeSquintRight EyeWideLeft EyeWideRight JawForward JawLeft JawOpen JawRight MouthClose MouthDimpleLeft MouthDimpleRight MouthFrownLeft MouthFrownRight MouthFunnel MouthLeft MouthLowerDownLeft MouthLowerDownRight MouthPressLeft MouthPressRight MouthPucker MouthRight MouthRollLower'.split(' ');
+  const r = expr([...all, 'happy', 'aa', 'EyeLookUpLeft']); assert.ok(Object.keys(r).length === all.length && r.CheekPuff === .4 && r.EyeBlinkLeft === 1 && r.MouthPucker === 0, 'perfect sync'); }
 // Cleaner: replace the worker when it has grown or is old, sooner while nobody is tracked; give up after a few failures in a row.
 const plan = new Plan(); plan.begin(0);
 assert.equal(plan.due(1, 100, true), '', 'loading is not growth'); assert.equal(plan.due(RULES.warm, 110, true), '');

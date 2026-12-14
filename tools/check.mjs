@@ -60,7 +60,7 @@ try {
       return out;
     });
     const on = r.filter(x => x[1]).map(x => x[2]).sort((a, b) => a - b); console.log('tracking: largest turn per drawn frame', on.at(-1).toFixed(1), 'deg');
-    for (let i = 1, at = 0, sum = 0; i < r.length; i++) {
+    for (let i = 1, at = r[0][0], sum = 0; i < r.length; i++) {
       const [t, open, turn] = r[i]; if (r[i - 1][1] && !open) { at = t; sum = 0; } if (!open && t - at > 400) sum += turn;
       if (!r[i - 1][1] && open) { const back = r.slice(i, i + 20); console.log(`lost ${((t - at) / 1000).toFixed(2)} s: moved ${sum.toFixed(2)} deg while held, then at most ${Math.max(...back.map(x => x[2])).toFixed(1)} deg and ${Math.max(...back.map(x => x[3])).toFixed(1)} cm per frame`); }
     }

@@ -5,9 +5,9 @@ const FOLLOW = .04, GLIDE = .6, SETTLE = .15; // seconds
 export class Held {
   constructor(value, lerp) { this.value = value; this.lerp = lerp; this.target = null; this.tau = FOLLOW; }
   /** glide = the target may be far away: start slowly, then catch up (about half a second). */
-  set(target, glide = false) { if (glide || !this.target) this.tau = GLIDE; this.target = target; }
+  set(target, glide = false) { if (glide || this.target === null) this.tau = GLIDE; this.target = target; }
   update(dt) {
-    if (!this.target) return this.value;
+    if (this.target === null) return this.value;
     this.tau = FOLLOW + (this.tau - FOLLOW) * Math.exp(-dt / SETTLE);
     this.value = this.lerp(this.value, this.target, 1 - Math.exp(-dt / this.tau));
     return this.value;

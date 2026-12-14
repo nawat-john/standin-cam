@@ -7,6 +7,7 @@ import { LensRun } from './lens.js';
 import { Gate, Held, jumped } from './hold.js';
 import { Reach, measureArms } from './reach.js';
 import { Detector } from './cleaner.js';
+import { faceOf } from './face.js';
 import * as models from './models.js';
 import * as shots from './record.js'; import { Quality } from './quality.js'; import { offline } from './offline.js';
 
@@ -27,7 +28,7 @@ $('view').addEventListener('webglcontextlost', () => { // pictures are not kept 
   if (document.hidden) document.addEventListener('visibilitychange', () => location.reload(), { once: true }); else location.reload();
 });
 const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1, .05, 60);
-scene.add(new THREE.HemisphereLight(0xffffff, 0x8888aa, 2)); const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(1, 2, 3); scene.add(sun);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8888aa, 1)); const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(1, 2, 3); scene.add(sun);
 const world = new World(), sensor = new Sensor(), aim = new THREE.Quaternion(), hips = new THREE.Quaternion(); // aim: of the camera when it took the last frame
 const frame = { w: 480, h: 640 }; let f = 1;
 function settings() {
@@ -43,16 +44,11 @@ function settings() {
 const REST = { leftUpperArm: -1.2, rightUpperArm: 1.2 };
 const BONES = ['hips', 'spine', 'chest', 'neck', 'head', ...['left', 'right'].flatMap(s => ['UpperArm', 'LowerArm', 'Hand', 'UpperLeg', 'LowerLeg', 'Foot'].map(b => s + b)), ...FINGER_BONES];
 const ANCHORS = { 11: 'leftUpperArm', 12: 'rightUpperArm', 23: 'leftUpperLeg', 24: 'rightUpperLeg', 27: 'leftFoot', 28: 'rightFoot', 2: 'leftEye', 5: 'rightEye' };
-const FACE = { // VRM expression <- ARKit blendshape names
-  blinkLeft: b => b.eyeBlinkLeft, blinkRight: b => b.eyeBlinkRight, aa: b => Math.min(1, 1.5 * b.jawOpen),
-  ou: b => b.mouthPucker, oh: b => b.mouthFunnel, happy: b => (b.mouthSmileLeft + b.mouthSmileRight) / 2,
-  sad: b => (b.mouthFrownLeft + b.mouthFrownRight) / 2, ee: b => (b.mouthStretchLeft + b.mouthStretchRight) / 2,
-  brow_up: b => Math.max(b.browInnerUp, b.browOuterUpLeft, b.browOuterUpRight), brow_down: b => (b.browDownLeft + b.browDownRight) / 2,
-};
 const turnTo = (a, b, k) => a.slerp(b, k), slide = (a, b, k) => a.lerp(b, k), number = (a, b, k) => a + (b - a) * k;
-const held = { bones: {}, face: Object.fromEntries([...Object.keys(FACE), 'lookX', 'lookY'].map(n => [n, new Held(0, number)])), place: new Held(toView(new THREE.Vector3(0, -.8, -3)), slide) };
+const held = { bones: {}, face: {}, place: new Held(toView(new THREE.Vector3(0, -.8, -3)), slide) };
 for (const b of BONES) held.bones[b] = new Held(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), REST[b] ?? 0), turnTo);
 
+let faces = {}, moving = []; // faces: what the expressions of this avatar follow; moving: everything that glides
 let vrm, fingerRest, arms, ankle, hip, old; // old: VRM 0.x, whose bones are turned 180 deg about y
 const turned = v => old ? v.set(-v.x, v.y, -v.z) : v, node = b => vrm.humanoid.getNormalizedBoneNode(b);
 let wearing = Promise.resolve();
@@ -63,6 +59,8 @@ const wear = blob => wearing = wearing.catch(() => {}).then(async () => { // one
 async function putOn(blob) {
   if (vrm) { models.dispose(vrm); vrm = null; } // free the old one first: two at once may not fit
   const next = await models.load(blob, renderer); old = next.meta?.metaVersion === '0'; vrm = next;
+  faces = faceOf(Object.keys(vrm.expressionManager?.expressionMap ?? {})); held.face = Object.fromEntries([...Object.keys(faces), 'lookX', 'lookY'].map(n => [n, new Held(0, number)]));
+  moving = [held.place, ...Object.values(held.bones), ...Object.values(held.face)];
   fingerRest = {}; // direction of every finger bone in the T-pose; a fingertip has no child bone, so it continues the one before
   for (const b of FINGER_BONES) {
     const tip = node(b)?.children.find(c => c.position.lengthSq() > 1e-8);
@@ -116,13 +114,13 @@ function detected({ pose: lm, world: body, face, hands, ms }) {
       for (const b of BONES) if (solved.rot[b]) held.bones[b].set(solved.rot[b], trust === 'back' || solved.glide?.includes(b));
     }
   } else { trust = gates.body.see(false); before = null; }
-  if (face !== undefined) {
+  if (face !== undefined && vrm) {
     const g = gates.face.see(!!face);
     if (g === 'ok' || g === 'back') {
       const b = face, look = gaze(b);
-      for (const n in FACE) held.face[n].set(FACE[n](b), g === 'back');
+      for (const n in faces) held.face[n].set(faces[n](b), g === 'back');
       held.face.lookX.set(THREE.MathUtils.clamp(look.x, -1, 1) * 90, g === 'back'); held.face.lookY.set(THREE.MathUtils.clamp(look.y, -1, 1) * 90, g === 'back');
-    } else if (g === 'lost') { held.face.blinkLeft.set(0); held.face.blinkRight.set(0); } // hold the look, but not closed eyes
+    } else if (g === 'lost') { for (const n in faces) if (/blink/i.test(n)) held.face[n].set(0); } // hold the look, but not closed eyes
   }
   return trust;
 }
@@ -170,10 +168,10 @@ async function look() {
 }
 
 // ---- drawing ----
-let last = 0; const moving = [held.place, ...Object.values(held.bones), ...Object.values(held.face)];
+let last = 0;
 function step(dt) {
   for (const h of moving) h.update(dt);
-  room(dt, sensor.live ? footY(ankle) : null); pose(); for (const n in FACE) vrm.expressionManager?.setValue(n, held.face[n].value);
+  room(dt, sensor.live ? footY(ankle) : null); pose(); for (const n in faces) vrm.expressionManager.setValue(n, held.face[n].value);
   if (vrm.lookAt) { vrm.lookAt.yaw = held.face.lookX.value; vrm.lookAt.pitch = held.face.lookY.value; }
   const d = Math.min(dt, .25), n = Math.max(1, Math.ceil(d * 60)); for (let i = 0; i < n; i++) vrm.update(d / n); // springs need short steps
   renderer.render(scene, camera); shots.drawn();
@@ -229,7 +227,7 @@ async function refresh() { $('model').replaceChildren(...[STOCK, ...await models
 /** Puts on a model from the shelf; a broken one falls back to the sample. */
 async function use(name) {
   say('กำลังเปิดโมเดล…');
-  try { await wear((name && await models.read(name)) || await (await fetch('./placeholder.vrm')).blob()); localStorage.setItem('model', name); say(''); }
+  try { await wear((name && await models.read(name)) || await (await fetch('./sample.vrm')).blob()); localStorage.setItem('model', name); say(''); }
   catch (e) { if (!name) throw e; await use(''); say('เปิดโมเดลไม่ได้: ' + e.message); }
   await refresh();
 }

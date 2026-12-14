@@ -1,5 +1,6 @@
 // The avatar: loading, shrinking to fit a phone, and the shelf of uploaded files (kept on this device only).
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { addParts } from './face.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 
 const MAX_TEXTURE = 2048, MAX_FILE = 150e6;
@@ -35,8 +36,12 @@ export async function load(blob, renderer) {
   if (blob.size > MAX_FILE) throw new Error(`ไฟล์ใหญ่เกิน ${MAX_FILE / 1e6} MB`);
   const url = URL.createObjectURL(blob);
   try {
-    const { scene, userData: { vrm } } = await loader.loadAsync(url);
+    const { scene, parser, userData: { vrm } } = await loader.loadAsync(url);
     if (!vrm) { VRMUtils.deepDispose(scene); throw new Error('ไฟล์นี้ไม่ใช่โมเดล VRM'); }
+    vrm.scene.traverse(o => { // VRM 0.x writes the names of the face's parts where three.js does not look
+      const at = parser.associations.get(o), p = parser.json.meshes[at?.meshes]?.primitives[at.primitives ?? 0]; if (o.morphTargetInfluences && p?.extras?.targetNames) o.morphTargetDictionary = Object.fromEntries(p.extras.targetNames.map((n, i) => [n, i]));
+    });
+    addParts(vrm);
     VRMUtils.removeUnnecessaryVertices(vrm.scene); VRMUtils.combineSkeletons(vrm.scene);
     VRMUtils.rotateVRM0(vrm); // VRM 0.x looks the other way
     vrm.scene.traverse(o => { o.frustumCulled = false; });

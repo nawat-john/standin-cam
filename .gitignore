@@ -8,7 +8,7 @@ public/wasm/
 *.glb
 *.fbx
 *.blend
-!/public/placeholder.vrm
+!/public/sample.vrm
 # signing keys
 *.jks
 *.keystore
