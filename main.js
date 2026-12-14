@@ -218,7 +218,7 @@ $('lens').onclick = () => {
   measured(''); lens = new LensRun(); sensor.path = []; $('lens').textContent = 'หยุดวัด'; $('sheet').close();
 };
 document.addEventListener('visibilitychange', () => { if (document.hidden) { stop(); crew.stop(); } else if (wanted) start(); }); // no camera and no detection while nobody looks: Android ends the biggest page first
-$('more').onclick = () => $('sheet').showModal(); $('close').onclick = () => $('sheet').close();
+$('version').textContent = 'ver. ' + VERSION; $('more').onclick = () => $('sheet').showModal(); $('close').onclick = () => $('sheet').close();
 $('sheet').onclick = e => { if (e.target === $('sheet')) $('sheet').close(); };
 $('face').onchange = $('hand').onchange = choose;
 

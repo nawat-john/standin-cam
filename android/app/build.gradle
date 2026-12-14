@@ -1,0 +1,50 @@
+apply plugin: 'com.android.application'
+
+def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
+def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
+def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
+
+def version = new groovy.json.JsonSlurper().parse(rootProject.file('../package.json')).version // the one place where it is written
+def (major, minor, patch) = version.tokenize('.')*.toInteger()
+
+android {
+    namespace = "com.nawatpim.standin"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "com.nawatpim.standin"
+        minSdkVersion rootProject.ext.minSdkVersion
+        versionCode major * 10000 + minor * 100 + patch
+        versionName version
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    signingConfigs {
+        release { // the same key for ever, or Android refuses the update: .keys/ here, secrets on GitHub
+            storeFile = file(System.getenv('KEY_FILE') ?: '../../.keys/standin.p12')
+            storeType = 'PKCS12'
+            storePassword = System.getenv('KEY_PASSWORD')
+            keyAlias = 'standin'
+            keyPassword = System.getenv('KEY_PASSWORD')
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig = System.getenv('KEY_PASSWORD') ? signingConfigs.release : null
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+}
+
+apply from: 'capacitor.build.gradle'

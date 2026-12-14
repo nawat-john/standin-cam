@@ -52,6 +52,16 @@ export function stop(r = rec) { if (r && r === rec) { rec = null; label('อั�
 function free(r) { for (const s of [r.stream, r.mic]) for (const t of s?.getTracks() ?? []) t.stop(); r.disk?.terminate(); if (r.ctx) r.ctx.canvas.width = 0; }
 
 // ---- what to do with it ----
+const app = window.Capacitor; // only inside the APK, see Gallery.java
+/** Into the phone's gallery, in pieces of 1 MB. */
+async function keep(file, share) {
+  const call = (name, o) => app.nativePromise('Gallery', name, o), base64 = b => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.slice(r.result.indexOf(',') + 1)); r.onerror = () => no(r.error); r.readAsDataURL(b); });
+  await call('open', { name: file.name, type: file.type }); for (let i = 0; i < file.size; i += 1e6) await call('write', { data: await base64(file.slice(i, i + 1e6)) }); await call('done', { share });
+}
+const put = async share => { const it = shown;
+  for (const id of ['save', 'share', 'drop']) $(id).disabled = true; $('note').textContent = 'กำลังบันทึก…';
+  try { await keep(it.file, share); if (shown === it) decided(); } catch (e) { $('note').textContent = 'บันทึกไม่ได้: ' + e.message; } finally { for (const id of ['save', 'share', 'drop']) $(id).disabled = false; }
+};
 const forget = async name => { localStorage.removeItem('saved ' + name); await (await shelf()).removeEntry(name).catch(() => {}); };
 const expire = name => setTimeout(forget, Math.max(0, Number(localStorage.getItem('saved ' + name)) + KEEP - Date.now()), name);
 let shown = null; // {file, url, disk, next: is there another one?}
@@ -59,7 +69,7 @@ function show(file, disk = false, note = '') {
   const url = file && URL.createObjectURL(file), video = file?.type.startsWith('video'); shown = { file, url, disk };
   $('shot').hidden = !file || video; $('clip').hidden = !video; if (file) $(video ? 'clip' : 'shot').src = url;
   $('takeName').textContent = !file ? 'อัดวิดีโอ' : video ? 'วิดีโอของคุณ' : 'รูปของคุณ'; $('note').textContent = note || (video ? `${(file.size / 1e6).toFixed(1)} MB` : '');
-  $('save').hidden = !file; $('share').hidden = !file || file.size > MAX_SHARE || !navigator.canShare?.({ files: [file] }); $('drop').textContent = file ? 'ลบทิ้ง' : 'ปิด';
+  $('save').hidden = !file; $('share').hidden = !file || !app && (file.size > MAX_SHARE || !navigator.canShare?.({ files: [file] })); $('drop').textContent = file ? 'ลบทิ้ง' : 'ปิด';
   $('take').showModal();
 }
 /** Shows the oldest recording nobody has decided about yet, or just the note. */
@@ -70,8 +80,8 @@ export async function offer(note = '') {
   const f = open.sort((a, b) => a.name < b.name ? -1 : 1)[0]; if (f || note) show(f && new File([f], f.name, { type: 'video/' + f.name.split('.').pop() }), true, note);
 }
 const decided = () => { if (shown.disk && shown.file) { localStorage.setItem('saved ' + shown.file.name, Date.now()); expire(shown.file.name); } shown.next = shown.disk; $('take').close(); };
-$('save').onclick = () => { const url = URL.createObjectURL(shown.file); Object.assign(document.createElement('a'), { href: url, download: shown.file.name }).click(); setTimeout(() => URL.revokeObjectURL(url), KEEP); decided(); };
-$('share').onclick = () => navigator.share({ files: [shown.file] }).then(decided, e => { if (e.name !== 'AbortError') $('note').textContent = 'แชร์ไม่ได้ ใช้ปุ่มบันทึกแทน'; });
+$('save').onclick = () => { if (app) return put(false); const url = URL.createObjectURL(shown.file); Object.assign(document.createElement('a'), { href: url, download: shown.file.name }).click(); setTimeout(() => URL.revokeObjectURL(url), KEEP); decided(); };
+$('share').onclick = () => app ? put(true) : navigator.share({ files: [shown.file] }).then(decided, e => { if (e.name !== 'AbortError') $('note').textContent = 'แชร์ไม่ได้ ใช้ปุ่มบันทึกแทน'; });
 $('drop').onclick = async () => { if (shown.disk && shown.file) { if (!confirm('ลบวิดีโอนี้ทิ้ง?')) return; await forget(shown.file.name); shown.next = true; } $('take').close(); };
 $('take').onclose = () => { // also by the back gesture: then the recording stays and is offered at the next start
   $('clip').removeAttribute('src'); $('clip').load(); $('shot').removeAttribute('src'); const { url, next } = shown; if (url) URL.revokeObjectURL(url); shown = null; if (next) offer();

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">StandIn</string>
+    <string name="title_activity_main">StandIn</string>
+    <string name="package_name">com.nawatpim.standin</string>
+    <string name="custom_url_scheme">com.nawatpim.standin</string>
+</resources>
