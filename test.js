@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import { Quaternion, Vector3 } from 'three';
 import { OneEuro, gaze, matchHands, solveHand, solvePose } from './solver.js';
+import { follow, move, pyramid } from './flow.js';
+import { apart, palette, search } from './link.js';
 import { World, anchorWeights, focal, fromView, ray, solvePosition, toView, viewFov } from './camera.js';
 import { Gate, Held, jumped } from './hold.js';
 import { Sensor, cameraTurn, phoneTurn } from './sensor.js';
@@ -281,4 +283,16 @@ const late = boss.see(null, 4); boss.want({ face: false, hand: true }); await la
 answer(made[0], { frame: bitmaps[2] }); assert.ok(!boss.free, 'the old worker has nothing to say');
 boss.want({ face: true, hand: true }); assert.equal(made.length, 2, 'face on = same worker'); answer(made[1], { ready: true }); assert.ok(!boss.free, 'still loading the face'); answer(made[1], { ready: true }); assert.ok(boss.free);
 boss.stop(); assert.ok(made[1].dead && !boss.free && boss.worker === null);
+
+// A body moved between two pictures: its surface tells by how much; its colours tell where it went.
+{
+  const w = 120, h = 160, pic = f => { const d = new Uint8ClampedArray(w * h * 4); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) d.set([...f(x, y), 255], 4 * (y * w + x)); return d; };
+  const cloth = (x, y) => { const v = 120 + 40 * Math.sin(x / 5 + y / 9) + 40 * Math.cos(y / 6 - x / 11) + 20 * Math.sin(x * y / 300); return [v, v, v]; };
+  const body = Array.from({ length: 33 }, () => ({ x: .5, y: .5, z: 0, visibility: 1 })); for (const [i, x, y] of [[11, .7, .3], [12, .3, .3], [23, .65, .8], [24, .35, .8], [13, .8, .5], [14, .2, .5]]) Object.assign(body[i], { x, y });
+  const A = pyramid(pic(cloth), w, h), s = follow(A, pyramid(pic((x, y) => cloth(x - 7.3, y + 4.6)), w, h), body), [x, y] = move(s, 60, 80);
+  assert.ok(Math.abs(x - 67.3) < .3 && Math.abs(y - 75.4) < .3, 'surface followed'); assert.equal(follow(A, pyramid(pic(() => [90, 90, 90]), w, h), body), null, 'nothing to follow on a wall');
+  const coat = (dx, dy) => pic((x, y) => Math.abs(x - 60 - dx) < 24 && Math.abs(y - 88 - dy) < 40 ? [200, 30, 30] : [60, 90, 120]), here = { a: 1, b: 0, x: 0, y: 0 }, table = palette(coat(0, 0), w, h, body);
+  const l = search(table, coat(-16, 20), w, h, here, body); assert.ok(Math.abs(l.x + 16) < 6 && Math.abs(l.y - 20) < 6, 'coat found again'); assert.equal(search(table, coat(300, 0), w, h, here, body), null, 'no coat, nobody');
+  assert.equal(apart(body, body, w, h), 0);
+}
 console.log('all OK');

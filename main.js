@@ -85,33 +85,33 @@ const forget = f => { f.x = f.dx = f.t = undefined; }; // whatever comes back mu
 let before = null, stats = { n: 0, took: 0, since: performance.now() };
 
 /** Where the avatar must stand so that its joints cover the person's. Uses the avatar's own joints, so its size does not matter. */
-function locate(rot, lm) {
+function locate(rot, lm, linked) {
   const saved = BONES.map(b => node(b)?.quaternion.clone());
   for (const b of BONES) { const n = node(b), q = rot[b] ?? held.bones[b].target ?? held.bones[b].value; if (n) old ? n.quaternion.set(-q.x, q.y, -q.z, q.w) : n.quaternion.copy(q); }
   vrm.humanoid.normalizedHumanBonesRoot.updateWorldMatrix(true, true);
-  const w = anchorWeights(lm), points = Object.entries(ANCHORS).flatMap(([i, b]) => {
+  const w = anchorWeights(lm, linked), points = Object.entries(ANCHORS).flatMap(([i, b]) => {
     const n = node(b); return n && w[i] > 0 ? [{ P: n.getWorldPosition(new THREE.Vector3()).sub(vrm.scene.position), ...ray(lm[i], f, frame.w, frame.h), w: w[i] }] : [];
   });
   BONES.forEach((b, i) => saved[i] && node(b).quaternion.copy(saved[i]));
   return solvePosition(points);
 }
 
-function detected({ pose: lm, world: body, face, hands, ms }) {
+function detected({ pose: lm, world: body, linked, face, hands, ms }) {
   const t = ms / 1000; let trust, place;
-  world.turn.set(sensor.at(ms, aim)); if (lens) measure(lm, ms);
+  world.turn.set(sensor.at(ms, aim)); if (lens) measure(linked ? null : lm, ms);
   if (lm && vrm) {
     if (!gates.body.open) forget(bodyFilter);
     const flat = bodyFilter.filter(body.flatMap(p => [p.x, p.y, p.z]), t);
     const solved = solvePose(body.map((p, i) => ({ x: flat[3 * i], y: flat[3 * i + 1], z: flat[3 * i + 2], visibility: p.visibility })), { upright: new THREE.Vector3(0, 1, 0).applyQuaternion(aim.clone().invert()) });
-    place = locate(solved.rot, lm); const at = place?.clone().add(hip).applyQuaternion(aim); // in the room, or a quick pan looks like a jump
+    place = locate(solved.rot, lm, linked); const at = place?.clone().add(hip).applyQuaternion(aim); // in the room, or a quick pan looks like a jump
     if (place && before && jumped(at, before.at, t - before.t)) gates.body.see(false);
-    trust = gates.body.see(!!place); if (place) before = { at, t, lm };
+    trust = gates.body.see(!!place); const swap = !!before && before.linked !== linked; if (place) before = { at, t, lm, linked }; // swap: arms now come from memory, or no longer
     if (trust === 'ok' || trust === 'back') {
       if (trust === 'back') { viewFilter.reset(); const p = world.back(fromView(held.place.value).add(hip), held.bones.hips.value); held.place.value = toView(p?.sub(hip) ?? place); }
       if (hands) { const found = matchHands(hands.image, lm); for (const s of ['left', 'right']) seeHand(s, hands.world[found[s]], hands.image[found[s]], t); }
       const view = viewFilter.filter(toView(place), t), glass = { f, ...frame }; held.place.set(view, trust === 'back');
       for (const s of ['left', 'right']) { reach[s].apply(solved, s, arms[s], fromView(view), lm, body, hand[s]?.lm && hand[s], glass, t); wearHand(s, solved); }
-      for (const b of BONES) if (solved.rot[b]) held.bones[b].set(solved.rot[b], trust === 'back' || solved.glide?.includes(b));
+      for (const b of BONES) if (solved.rot[b]) held.bones[b].set(solved.rot[b], trust === 'back' || swap || solved.glide?.includes(b));
     }
   } else { trust = gates.body.see(false); before = null; }
   if (face !== undefined && vrm) {
