@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id), sw = navigator.serviceWorker;
 
 /** Resolves when the models are on the phone, or at once when they cannot be kept. @param idle may the page be reloaded now? */
 export async function offline(idle) {
-  if (!import.meta.env.PROD || !sw) return;
+  if (!import.meta.env.PROD || !sw || window.Capacitor) return; // the APK has everything inside, and an old copy must not outlive an update of the app
   const first = !sw.controller; let failed = '', reg;
   sw.addEventListener('message', ({ data: d }) => {
     if (d.error) failed = d.error; if (!first || !d.total) return;
