@@ -49,7 +49,7 @@ jobs:
           target: google_apis
           arch: x86_64
           ram-size: 6144M
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back emulated -camera-front emulated
+          emulator-options: -no-window -gpu swangle_indirect -noaudio -no-boot-anim -camera-back emulated -camera-front emulated
           script: node tools/phone.mjs apk/app-debug.apk
       - if: always()
         uses: actions/upload-artifact@v7
