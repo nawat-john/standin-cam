@@ -35,8 +35,8 @@ export async function load(blob, renderer) {
   if (blob.size > MAX_FILE) throw new Error(`ไฟล์ใหญ่เกิน ${MAX_FILE / 1e6} MB`);
   const url = URL.createObjectURL(blob);
   try {
-    const { vrm } = (await loader.loadAsync(url)).userData;
-    if (!vrm) throw new Error('ไฟล์นี้ไม่ใช่โมเดล VRM');
+    const { scene, userData: { vrm } } = await loader.loadAsync(url);
+    if (!vrm) { VRMUtils.deepDispose(scene); throw new Error('ไฟล์นี้ไม่ใช่โมเดล VRM'); }
     VRMUtils.removeUnnecessaryVertices(vrm.scene); VRMUtils.combineSkeletons(vrm.scene);
     VRMUtils.rotateVRM0(vrm); // VRM 0.x looks the other way
     vrm.scene.traverse(o => { o.frustumCulled = false; });
