@@ -16,7 +16,7 @@ async function want(name, on) { // a task that is switched off gives its memory 
   if (!on) { tasks[name]?.close(); delete tasks[name]; return; }
   if (tasks[name]) return;
   self.ModuleFactory = await factory;
-  tasks[name] = await make[name]({ baseOptions: { modelAssetPath: `${root}models/${name}.task`, delegate: 'GPU' }, runningMode: 'VIDEO' });
+  tasks[name] = await make[name]({ baseOptions: { modelAssetPath: `${root}models/${name === 'pose' ? 'pose_full' : name}.task`, delegate: 'GPU' }, runningMode: 'VIDEO' });
 }
 
 let turn = 0, queue = Promise.resolve();

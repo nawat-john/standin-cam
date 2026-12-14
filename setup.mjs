@@ -1,7 +1,7 @@
 // Puts MediaPipe's models and WASM into public/. They are downloads, so they are not committed.
 import fs from 'node:fs';
 const base = 'https://storage.googleapis.com/mediapipe-models/';
-const models = { pose: 'pose_landmarker/pose_landmarker_lite', face: 'face_landmarker/face_landmarker', hand: 'hand_landmarker/hand_landmarker' };
+const models = { pose_full: 'pose_landmarker/pose_landmarker_full', face: 'face_landmarker/face_landmarker', hand: 'hand_landmarker/hand_landmarker' };
 fs.mkdirSync('public/models', { recursive: true }); fs.mkdirSync('public/wasm', { recursive: true });
 for (const [name, path] of Object.entries(models)) {
   const to = `public/models/${name}.task`; if (fs.existsSync(to)) continue;
