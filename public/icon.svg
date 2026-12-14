@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!-- the PNGs are pictures of this file; the maskable one has square corners -->
+  <rect width="512" height="512" rx="112" fill="#20262e"/>
+  <path d="M112 180v-44a24 24 0 0 1 24-24h44M332 112h44a24 24 0 0 1 24 24v44M400 332v44a24 24 0 0 1-24 24h-44M180 400h-44a24 24 0 0 1-24-24v-44" fill="none" stroke="#eef1f4" stroke-width="24" stroke-linecap="round"/>
+  <g fill="#ffb454"><circle cx="256" cy="188" r="44"/><path d="M176 352v-28a80 80 0 0 1 160 0v28a16 16 0 0 1-16 16H192a16 16 0 0 1-16-16z"/></g>
+</svg>

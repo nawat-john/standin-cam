@@ -102,6 +102,16 @@ assert.ok(Math.abs(viewFov(f43, 480, 640, 384 / 832) - 67) < 1e-9 && viewFov(f43
 const whole = Array.from({ length: 33 }, () => ({ x: .5, y: .5, visibility: 1 })), close = whole.map((p, i) => i > 22 ? { ...p, y: 1.4 } : p);
 assert.ok(anchorWeights(whole)[23] === 1 && anchorWeights(whole)[2] < .2 && anchorWeights(close)[23] === 0 && anchorWeights(close)[2] === 1, 'body hangs on the hips, a close-up on the eyes');
 
+// Quality: gives up one step after some slow seconds, and does not swing between two steps.
+const { Quality } = await import('./quality.js');
+const drive = (rates, n, q = new Quality()) => { const levels = []; for (let i = 0; i < n; i++) { q.see(...rates(q.level, i)); levels.push(q.level); } return { q, levels, steps: levels.filter((l, i) => i && l !== levels[i - 1]).length }; };
+assert.equal(drive(() => [30, 30], 300).steps, 0, 'a fast phone is left alone');
+assert.equal(drive((_, i) => i % 5 ? [20, 30] : [4, 12], 300).steps, 0, 'single stutters do not count');
+assert.deepEqual(drive(() => [8, 20], 12).levels, [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3], 'a slow phone goes down in order and stays');
+assert.equal(drive(() => [15, 27], 300, Object.assign(new Quality(), { level: 2 })).steps, 0, 'just good enough: nothing moves');
+const edge = drive(l => l < 1 ? [10, 22] : [20, 30], 900); assert.ok(edge.steps <= 11 && edge.q.level === 1, `half an hour between two steps: ${edge.steps} changes`);
+const cooled = drive((_, i) => i < 30 ? [8, 20] : [25, 30], 120); assert.equal(cooled.q.level, 0, 'back to full quality once the phone is fast again');
+
 // Hold: freeze while lost, do not believe a single frame, then come back without a jump.
 const gate = new Gate(), seenAs = [1, 1, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1].map(x => gate.see(!!x));
 assert.deepEqual(seenAs, ['wait', 'wait', 'back', 'ok', 'lost', 'lost', 'wait', 'lost', 'wait', 'wait', 'back', 'ok']);
