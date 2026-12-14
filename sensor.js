@@ -23,7 +23,7 @@ export class Sensor {
   shaken(t, acc, rate) {
     const a = Math.hypot(acc?.x ?? 0, acc?.y ?? 0, acc?.z ?? 0) + .5 * rad(Math.hypot(rate?.alpha ?? 0, rate?.beta ?? 0, rate?.gamma ?? 0));
     this.#shake = Math.max(a, this.#shake * Math.exp((this.#last - t) / 300)); this.#last = t;
-    if (this.path && this.live && acc?.x != null && this.path.length < 4000) { const v = new Vector3(acc.x, acc.y, acc.z).applyQuaternion(this.#q[(this.count - 1) % SIZE]); this.path.push(t, v.x, v.y, v.z); }
+    if (this.path && this.live && (acc?.x || acc?.y || acc?.z) && this.path.length < 4000) { const v = new Vector3(acc.x, acc.y, acc.z).applyQuaternion(this.#q[(this.count - 1) % SIZE]); this.path.push(t, v.x, v.y, v.z); }
   }
   /** 0 = the phone stands still, 1 = it is carried around. */
   get moving() { return MathUtils.smoothstep(this.#shake, CALM, SHAKY); }

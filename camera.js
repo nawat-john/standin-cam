@@ -32,8 +32,8 @@ export function solvePosition(points) {
 const seen = p => p.x > -.05 && p.x < 1.05 && p.y > -.05 && p.y < 1.05 ? MathUtils.smoothstep(p.visibility ?? 1, .3, .7) : 0;
 /** Weights of shoulders, hips, ankles and eyes: the whole body hangs on torso and feet, a close-up on the face, and it fades between them. */
 export function anchorWeights(lm) {
-  const hips = Math.min(seen(lm[23]), seen(lm[24])), eyes = 1 - .9 * hips;
-  return { 11: seen(lm[11]), 12: seen(lm[12]), 23: hips, 24: hips, 27: .5 * hips * seen(lm[27]), 28: .5 * hips * seen(lm[28]), 2: eyes * seen(lm[2]), 5: eyes * seen(lm[5]) };
+  const hips = Math.min(seen(lm[23]), seen(lm[24])), eyes = 1 - .9 * hips, arms = .4 + .6 * hips; // avatars have narrow shoulders: fully trusted, they pull the avatar too near and its face off the person's
+  return { 11: arms * seen(lm[11]), 12: arms * seen(lm[12]), 23: hips, 24: hips, 27: .5 * hips * seen(lm[27]), 28: .5 * hips * seen(lm[28]), 2: eyes * seen(lm[2]), 5: eyes * seen(lm[5]) };
 }
 
 /** Position <-> (ray x, ray y, log distance). Depth is the noisy axis; filtered alone it cannot push the model sideways off the person. */

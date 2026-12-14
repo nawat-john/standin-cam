@@ -18,6 +18,12 @@ function basis(left, up) {
   return new Quaternion().setFromRotationMatrix(new Matrix4().makeBasis(x, z.clone().cross(x), z));
 }
 
+/** The smallest swing that takes a limb from its rest direction to `dir` (both unit vectors, dir in world axes). */
+export function aimBone({ rot, world }, bone, parent, rest, dir) {
+  const base = world[parent], q = new Quaternion().setFromUnitVectors(rest, dir.clone().applyQuaternion(base.clone().invert()));
+  rot[bone] = q; world[bone] = base.clone().multiply(q);
+}
+
 /**
  * @param lm 33 world landmarks {x,y,z,visibility}
  * @param knobs {yawOffset (rad), minVisibility, upright = away from gravity, as the camera sees it}
@@ -50,13 +56,7 @@ export function solvePose(lm, { yawOffset = 0, minVisibility = 0.1, upright = ne
     put('neck', 'chest', chest.clone().slerp(head, 0.4));
     put('head', 'neck', head);
   }
-  // Limbs: the smallest swing that takes the rest direction to the measured one.
-  const aim = (bone, parent, rest, from, to) => {
-    const base = world[parent];
-    const dir = to.clone().sub(from).normalize().applyQuaternion(base.clone().invert());
-    const q = new Quaternion().setFromUnitVectors(rest, dir);
-    rot[bone] = q; world[bone] = base.clone().multiply(q);
-  };
+  const solved = { rot, world }, aim = (bone, parent, rest, from, to) => aimBone(solved, bone, parent, rest, to.clone().sub(from).normalize());
   const down = new Vector3(0, -1, 0);
   for (const [s, o, k] of SIDES) {
     const j = n => p[L[n] + o], ok = (...n) => seen(...n.map(x => L[x] + o)), out = new Vector3(k, 0, 0);
