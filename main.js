@@ -7,9 +7,10 @@ import { LensRun } from './lens.js';
 import { Gate, Held, jumped } from './hold.js';
 import { Reach, measureArms } from './reach.js';
 import * as models from './models.js';
+import * as shots from './record.js'; import { Quality } from './quality.js'; import { offline } from './offline.js';
 
-const $ = id => document.getElementById(id), video = $('video'), say = t => { $('status').textContent = t; $('status').hidden = !t; };
-const FPS = 30, PIXELS = 1.5; // enough for a phone screen; more costs memory and heat
+const $ = id => document.getElementById(id), video = $('video'), say = t => { if ($('status').textContent !== t) $('status').textContent = t; $('status').hidden = !t; }; // a screen reader repeats every change
+const FPS = 30, quality = new Quality(); // at most 1.5 pixels per CSS pixel: more costs memory and heat
 for (const id of ['color', 'real', 'face', 'hand', 'cutoff']) { // settings survive a restart
   const el = $(id), k = el.type === 'checkbox' ? 'checked' : 'value', old = localStorage.getItem(id);
   if (old !== null) el[k] = k === 'checked' ? old === 'true' : old;
@@ -17,7 +18,7 @@ for (const id of ['color', 'real', 'face', 'hand', 'cutoff']) { // settings surv
 }
 
 // ---- scene: empty, one colour ----
-const renderer = new THREE.WebGLRenderer({ canvas: $('view'), antialias: true, alpha: true }); renderer.setPixelRatio(Math.min(devicePixelRatio, PIXELS));
+const renderer = new THREE.WebGLRenderer({ canvas: $('view'), antialias: true, alpha: true }); renderer.setPixelRatio(Math.min(devicePixelRatio, quality.step.pixels));
 $('view').addEventListener('webglcontextlost', () => location.reload()); // pictures are not kept in RAM, so start over
 const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1, .05, 60);
 scene.add(new THREE.HemisphereLight(0xffffff, 0x8888aa, 2)); const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(1, 2, 3); scene.add(sun);
@@ -133,20 +134,21 @@ const worker = new Worker(new URL('./detect.worker.js', import.meta.url), { type
 const ctx = $('cam').getContext('2d');
 worker.onerror = e => say('ตัวจับภาพเปิดไม่ได้: ' + (e.message ?? ''));
 worker.onmessage = ({ data: d }) => {
-  busy = false; if (d.error) return say('จับภาพไม่ได้: ' + d.error); if (d.ready) { ready = true; return say(''); }
+  busy = false; if (d.error) return say('จับภาพไม่ได้: ' + d.error); if (d.ready) { ready = true; if (wanted) say(''); return; } // another message, such as a refused camera, stays
   const trust = detected({ ...d, ms: lastMs }), c = $('cam');
   if (c.width !== d.frame.width || c.height !== d.frame.height) { c.width = d.frame.width; c.height = d.frame.height; }
   ctx.drawImage(d.frame, 0, 0); d.frame.close();
   if (d.pose && !$('real').checked) { ctx.fillStyle = '#ffb454'; for (const p of d.pose) if (p.visibility > .5) ctx.fillRect(p.x * c.width - 5, p.y * c.height - 5, 10, 10); }
   if (video.srcObject || video.src) say(lens ? lens.text : trust !== 'lost' ? '' : gates.body.ever ? 'มองไม่เห็นตัวคน ค้างท่าไว้' : 'ยืนให้เห็นไหล่ทั้งสองข้างในภาพ');
   stats.n++; stats.took += d.took; const s = (performance.now() - stats.since) / 1000;
-  if (s > 2) { $('stats').textContent = `จับภาพ ${(stats.n / s).toFixed(0)} ครั้ง/วินาที · ${(stats.took / stats.n).toFixed(0)} ms · วาด ${(stats.drawn / s).toFixed(0)} fps`; stats = { n: 0, took: 0, drawn: 0, since: performance.now() }; }
+  if (s > 2) { $('stats').textContent = `จับภาพ ${(stats.n / s).toFixed(0)} ครั้ง/วินาที · ${(stats.took / stats.n).toFixed(0)} ms · วาด ${(stats.drawn / s).toFixed(0)} fps${quality.level ? ` · ลดคุณภาพขั้น ${quality.level}` : ''}`; adapt(stats.n / s, stats.drawn / s); stats = { n: 0, took: 0, drawn: 0, since: performance.now() }; }
 };
 const choose = () => { worker.postMessage({ on: { face: $('face').checked, hand: $('hand').checked } }); if (!$('hand').checked) for (const s of ['left', 'right']) if (hand[s]) hand[s].lm = null; };
+function adapt(detect, draw) { if (quality.see(detect, draw)) { renderer.setPixelRatio(Math.min(devicePixelRatio, quality.step.pixels)); if (vrm) renderer.render(scene, camera); } }
 async function look() {
   if (busy || video.readyState < 2 || video.paused) return; busy = true;
   const { videoWidth: w, videoHeight: h } = video; if (w !== frame.w || h !== frame.h) { Object.assign(frame, { w, h }); settings(); }
-  const bitmap = await createImageBitmap(video); lastMs = Math.max(performance.now(), lastMs + 1); worker.postMessage({ frame: bitmap, ms: lastMs }, [bitmap]);
+  const k = quality.step.side / Math.max(w, h), bitmap = await createImageBitmap(video, k < 1 ? { resizeWidth: Math.round(w * k), resizeHeight: Math.round(h * k) } : {}); lastMs = Math.max(performance.now(), lastMs + 1); worker.postMessage({ frame: bitmap, ms: lastMs, less: quality.step.less }, [bitmap]);
 }
 
 // ---- drawing ----
@@ -156,7 +158,7 @@ function step(dt) {
   room(dt, sensor.live ? footY(ankle) : null); pose(); for (const n in FACE) vrm.expressionManager?.setValue(n, held.face[n].value);
   if (vrm.lookAt) { vrm.lookAt.yaw = held.face.lookX.value; vrm.lookAt.pitch = held.face.lookY.value; }
   const d = Math.min(dt, .25), n = Math.max(1, Math.ceil(d * 60)); for (let i = 0; i < n; i++) vrm.update(d / n); // springs need short steps
-  renderer.render(scene, camera);
+  renderer.render(scene, camera); shots.drawn();
 }
 function loop(now) {
   requestAnimationFrame(loop); if (now - last < 1000 / FPS - 4) return;
@@ -165,15 +167,19 @@ function loop(now) {
 
 // ---- buttons ----
 let facing = localStorage.getItem('facing') ?? 'user', wanted = false, awake;
-function stop() { sensor.stop(); for (const t of video.srcObject?.getTracks() ?? []) t.stop(); video.srcObject = null; }
+const TROUBLE = {
+  NotAllowedError: 'ยังไม่ได้อนุญาตให้ใช้กล้อง แตะไอคอนหน้าที่อยู่เว็บ อนุญาตกล้อง แล้วลองอีกครั้ง', NotFoundError: 'ไม่พบกล้องในเครื่องนี้',
+  NotReadableError: 'กล้องถูกแอปอื่นใช้อยู่ ปิดแอปนั้นแล้วกดเปิดกล้องอีกครั้ง', TypeError: 'เบราว์เซอร์นี้เปิดกล้องไม่ได้ ใช้ Chrome และเปิดผ่าน https',
+};
+function stop() { shots.stop(); sensor.stop(); for (const t of video.srcObject?.getTracks() ?? []) t.stop(); video.srcObject = null; }
 async function start() {
   stop(); say('กำลังเปิดกล้อง…'); measured(''); sensor.listen(facing === 'user'); gates.body = new Gate(); // another camera, another place: start over from what is on the screen
   try {
     video.srcObject = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } });
-    await video.play(); wanted = true; $('cam').hidden = false; if (!ready) say('กำลังเตรียมตัวจับภาพ ครั้งแรกใช้เวลาสักครู่…'); $('start').textContent = 'ปิดกล้อง';
+    await video.play(); wanted = true; localStorage.setItem('seen', 1); $('hint').hidden = true; $('cam').hidden = false; if (!ready) say('กำลังเตรียมตัวจับภาพ ครั้งแรกใช้เวลาสักครู่…'); $('start').textContent = 'ปิดกล้อง';
     for (const el of [$('stage'), $('cam')]) el.classList.toggle('mirror', facing === 'user');
     awake = await navigator.wakeLock?.request('screen').catch(() => null);
-  } catch (e) { wanted = false; say(e.name === 'NotAllowedError' ? 'ยังไม่ได้อนุญาตให้ใช้กล้อง เปิดสิทธิ์กล้องแล้วลองอีกครั้ง' : 'เปิดกล้องไม่ได้: ' + e.message); }
+  } catch (e) { wanted = false; stop(); $('cam').hidden = true; $('start').textContent = 'เปิดกล้อง'; say(TROUBLE[e.name] ?? 'เปิดกล้องไม่ได้: ' + e.message); }
 }
 $('start').onclick = () => { if (!wanted) return start(); wanted = false; stop(); awake?.release(); $('cam').hidden = true; $('start').textContent = 'เปิดกล้อง'; say(''); };
 $('flip').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; localStorage.setItem('facing', facing); recall(); if (wanted) start(); };
@@ -213,8 +219,9 @@ $('file').onchange = async e => {
   catch (err) { await use(localStorage.getItem('model') ?? ''); say('เปิดโมเดลไม่ได้: ' + err.message); }
 };
 
-new ResizeObserver(settings).observe($('stage')); settings(); choose();
+new ResizeObserver(settings).observe($('stage')); settings(); $('hint').hidden = !!localStorage.getItem('seen');
+offline(() => !wanted && !document.querySelector('dialog[open]')).then(choose);
 await use(localStorage.getItem('model') ?? '').catch(e => say('เปิดโมเดลไม่ได้: ' + e.message));
 requestAnimationFrame(loop);
 if (import.meta.env.DEV) window.app = { world, sensor, get before() { return before; }, get f() { return f; }, held, gates, camera, frame, node, renderer, video, get vrm() { return vrm; } }; // for check.mjs
-window.ready = true;
+window.ready = true; shots.offer();

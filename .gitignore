@@ -14,3 +14,4 @@ public/wasm/
 *.keystore
 .keys/
 .claude/settings.local.json
+dist-*/
