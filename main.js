@@ -1,13 +1,15 @@
 // Camera -> detect.worker.js -> solver.js (pose) + camera.js (position) -> hold.js -> the avatar on screen.
 import * as THREE from 'three';
 import { FINGER_BONES, OneEuro, gaze, matchHands, solveHand, solvePose } from './solver.js';
-import { ViewFilter, anchorWeights, focal, fromView, ray, solvePosition, toView, viewFov } from './camera.js';
+import { ViewFilter, World, anchorWeights, focal, fromView, ray, solvePosition, toView, viewFov } from './camera.js';
+import { Sensor } from './sensor.js';
+import { LensRun } from './lens.js';
 import { Gate, Held, jumped } from './hold.js';
 import * as models from './models.js';
 
 const $ = id => document.getElementById(id), video = $('video'), say = t => { $('status').textContent = t; $('status').hidden = !t; };
 const FPS = 30, PIXELS = 1.5; // enough for a phone screen; more costs memory and heat
-for (const id of ['color', 'real', 'face', 'hand', 'fov', 'cutoff']) { // settings survive a restart
+for (const id of ['color', 'real', 'face', 'hand', 'cutoff']) { // settings survive a restart
   const el = $(id), k = el.type === 'checkbox' ? 'checked' : 'value', old = localStorage.getItem(id);
   if (old !== null) el[k] = k === 'checked' ? old === 'true' : old;
   el.addEventListener('input', () => { localStorage.setItem(id, el[k]); settings(); });
@@ -18,6 +20,7 @@ const renderer = new THREE.WebGLRenderer({ canvas: $('view'), antialias: true, a
 $('view').addEventListener('webglcontextlost', () => location.reload()); // pictures are not kept in RAM, so start over
 const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1, .05, 60);
 scene.add(new THREE.HemisphereLight(0xffffff, 0x8888aa, 2)); const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(1, 2, 3); scene.add(sun);
+const world = new World(), sensor = new Sensor(), aim = new THREE.Quaternion(), hips = new THREE.Quaternion(); // aim: of the camera when it took the last frame
 const frame = { w: 480, h: 640 }; let f = 1;
 function settings() {
   const { clientWidth: w, clientHeight: h } = $('stage');
@@ -42,7 +45,7 @@ const turnTo = (a, b, k) => a.slerp(b, k), slide = (a, b, k) => a.lerp(b, k), nu
 const held = { bones: {}, face: Object.fromEntries([...Object.keys(FACE), 'lookX', 'lookY'].map(n => [n, new Held(0, number)])), place: new Held(toView(new THREE.Vector3(0, -.8, -3)), slide) };
 for (const b of BONES) held.bones[b] = new Held(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), REST[b] ?? 0), turnTo);
 
-let vrm, fingerRest, old; // old: VRM 0.x, whose bones are turned 180 deg about y
+let vrm, fingerRest, ankle, hip, old; // old: VRM 0.x, whose bones are turned 180 deg about y
 const turned = v => old ? v.set(-v.x, v.y, -v.z) : v, node = b => vrm.humanoid.getNormalizedBoneNode(b);
 async function wear(blob) {
   if (vrm) { models.dispose(vrm); vrm = null; } // free the old one first: two at once may not fit
@@ -52,11 +55,15 @@ async function wear(blob) {
     const tip = node(b)?.children.find(c => c.position.lengthSq() > 1e-8);
     fingerRest[b] = tip ? turned(tip.position.clone().normalize()) : fingerRest[b.replace('Distal', /Thumb/.test(b) ? 'Proximal' : 'Intermediate')];
   }
-  scene.add(vrm.scene); pose(); vrm.scene.updateMatrixWorld(true); vrm.springBoneManager?.setInitState(); vrm.springBoneManager?.reset();
+  scene.add(vrm.scene); vrm.scene.updateMatrixWorld(true); ankle = footY(0); hip = node('hips').getWorldPosition(new THREE.Vector3()); room(0); pose(); vrm.scene.updateMatrixWorld(true); vrm.springBoneManager?.setInitState(); vrm.springBoneManager?.reset();
 }
+const footY = floor => Math.min(node('leftFoot').matrixWorld.elements[13], node('rightFoot').matrixWorld.elements[13]) - floor; // as last drawn
+// The room holds the hips, the point the avatar turns about; held.place is the model's origin, hip away from there.
+const room = (dt, foot = null) => world.update(dt, fromView(held.place.value).add(hip), gates.body.ever && !gates.body.open, sensor.moving, foot);
 function pose() {
-  for (const b of BONES) { const n = node(b), q = held.bones[b].value; if (n) old ? n.quaternion.set(-q.x, q.y, -q.z, q.w) : n.quaternion.copy(q); }
-  vrm.scene.position.copy(fromView(held.place.value));
+  for (const b of BONES) { const n = node(b), q = b === 'hips' ? hips.multiplyQuaternions(world.axes, held.bones.hips.value) : held.bones[b].value; if (n) old ? n.quaternion.set(-q.x, q.y, -q.z, q.w) : n.quaternion.copy(q); }
+  vrm.scene.position.copy(world.avatar).sub(hip); camera.position.copy(world.camera); camera.quaternion.copy(world.turn.value);
+  sun.position.set(1, 2, 3).applyQuaternion(world.axes); // always from behind the camera
 }
 
 // ---- one detection ----
@@ -77,17 +84,18 @@ function locate(rot, lm) {
   return solvePosition(points);
 }
 
-function detected({ pose: lm, world, face, hands, ms }) {
+function detected({ pose: lm, world: body, face, hands, ms }) {
   const t = ms / 1000; let trust, place;
+  world.turn.set(sensor.at(ms, aim)); if (lens) measure(lm, ms);
   if (lm && vrm) {
     if (!gates.body.open) forget(bodyFilter);
-    const flat = bodyFilter.filter(world.flatMap(p => [p.x, p.y, p.z]), t);
-    const solved = solvePose(world.map((p, i) => ({ x: flat[3 * i], y: flat[3 * i + 1], z: flat[3 * i + 2], visibility: p.visibility })));
-    place = locate(solved.rot, lm);
-    if (place && before && jumped(place, before.place, t - before.t)) gates.body.see(false);
-    trust = gates.body.see(!!place); if (place) before = { place, t, lm };
+    const flat = bodyFilter.filter(body.flatMap(p => [p.x, p.y, p.z]), t);
+    const solved = solvePose(body.map((p, i) => ({ x: flat[3 * i], y: flat[3 * i + 1], z: flat[3 * i + 2], visibility: p.visibility })), { upright: new THREE.Vector3(0, 1, 0).applyQuaternion(aim.clone().invert()) });
+    place = locate(solved.rot, lm); const at = place?.clone().add(hip).applyQuaternion(aim); // in the room, or a quick pan looks like a jump
+    if (place && before && jumped(at, before.at, t - before.t)) gates.body.see(false);
+    trust = gates.body.see(!!place); if (place) before = { at, t, lm };
     if (trust === 'ok' || trust === 'back') {
-      if (trust === 'back') viewFilter.reset();
+      if (trust === 'back') { viewFilter.reset(); const p = world.back(fromView(held.place.value).add(hip), held.bones.hips.value); held.place.value = toView(p?.sub(hip) ?? place); }
       if (hands) { const found = matchHands(hands.image, lm); for (const s of ['left', 'right']) seeHand(s, hands.world[found[s]], t); }
       for (const s of ['left', 'right']) wearHand(s, solved);
       held.place.set(viewFilter.filter(toView(place), t), trust === 'back');
@@ -128,7 +136,7 @@ worker.onmessage = ({ data: d }) => {
   if (c.width !== d.frame.width || c.height !== d.frame.height) { c.width = d.frame.width; c.height = d.frame.height; }
   ctx.drawImage(d.frame, 0, 0); d.frame.close();
   if (d.pose && !$('real').checked) { ctx.fillStyle = '#ffb454'; for (const p of d.pose) if (p.visibility > .5) ctx.fillRect(p.x * c.width - 5, p.y * c.height - 5, 10, 10); }
-  if (video.srcObject || video.src) say(trust !== 'lost' ? '' : gates.body.ever ? 'มองไม่เห็นตัวคน ค้างท่าไว้' : 'ยืนให้เห็นไหล่ทั้งสองข้างในภาพ');
+  if (video.srcObject || video.src) say(lens ? lens.text : trust !== 'lost' ? '' : gates.body.ever ? 'มองไม่เห็นตัวคน ค้างท่าไว้' : 'ยืนให้เห็นไหล่ทั้งสองข้างในภาพ');
   stats.n++; stats.took += d.took; const s = (performance.now() - stats.since) / 1000;
   if (s > 2) { $('stats').textContent = `จับภาพ ${(stats.n / s).toFixed(0)} ครั้ง/วินาที · ${(stats.took / stats.n).toFixed(0)} ms · วาด ${(stats.drawn / s).toFixed(0)} fps`; stats = { n: 0, took: 0, drawn: 0, since: performance.now() }; }
 };
@@ -143,7 +151,7 @@ async function look() {
 let last = 0;
 function step(dt) {
   for (const h of [held.place, ...Object.values(held.bones), ...Object.values(held.face)]) h.update(dt);
-  pose(); for (const n in FACE) vrm.expressionManager?.setValue(n, held.face[n].value);
+  room(dt, sensor.live ? footY(ankle) : null); pose(); for (const n in FACE) vrm.expressionManager?.setValue(n, held.face[n].value);
   if (vrm.lookAt) { vrm.lookAt.yaw = held.face.lookX.value; vrm.lookAt.pitch = held.face.lookY.value; }
   const d = Math.min(dt, .25), n = Math.max(1, Math.ceil(d * 60)); for (let i = 0; i < n; i++) vrm.update(d / n); // springs need short steps
   renderer.render(scene, camera);
@@ -155,9 +163,9 @@ function loop(now) {
 
 // ---- buttons ----
 let facing = localStorage.getItem('facing') ?? 'user', wanted = false, awake;
-function stop() { for (const t of video.srcObject?.getTracks() ?? []) t.stop(); video.srcObject = null; }
+function stop() { sensor.stop(); for (const t of video.srcObject?.getTracks() ?? []) t.stop(); video.srcObject = null; }
 async function start() {
-  stop(); say('กำลังเปิดกล้อง…');
+  stop(); say('กำลังเปิดกล้อง…'); measured(''); sensor.listen(facing === 'user'); gates.body = new Gate(); // another camera, another place: start over from what is on the screen
   try {
     video.srcObject = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } });
     await video.play(); wanted = true; $('cam').hidden = false; if (!ready) say('กำลังเตรียมตัวจับภาพ ครั้งแรกใช้เวลาสักครู่…'); $('start').textContent = 'ปิดกล้อง';
@@ -166,7 +174,21 @@ async function start() {
   } catch (e) { wanted = false; say(e.name === 'NotAllowedError' ? 'ยังไม่ได้อนุญาตให้ใช้กล้อง เปิดสิทธิ์กล้องแล้วลองอีกครั้ง' : 'เปิดกล้องไม่ได้: ' + e.message); }
 }
 $('start').onclick = () => { if (!wanted) return start(); wanted = false; stop(); awake?.release(); $('cam').hidden = true; $('start').textContent = 'เปิดกล้อง'; say(''); };
-$('flip').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; localStorage.setItem('facing', facing); if (wanted) start(); };
+$('flip').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; localStorage.setItem('facing', facing); recall(); if (wanted) start(); };
+// Every camera has its own lens angle: set by hand, or measured by turning the phone.
+const recall = () => { $('fov').value = localStorage.getItem('fov.' + facing) ?? $('fov').defaultValue; settings(); }; recall();
+$('fov').addEventListener('input', () => { localStorage.setItem('fov.' + facing, $('fov').value); settings(); });
+let lens = null;
+function measured(text) { lens = sensor.path = null; $('lens').textContent = 'วัดมุมเลนส์'; if (text) $('lensOut').textContent = text; }
+function measure(lm, ms) {
+  lens.see(lm, aim, ms - sensor.latency, sensor.path, frame.w, frame.h); if (lens.fov === null) return;
+  if (lens.fov) { $('fov').value = lens.fov; $('fov').dispatchEvent(new Event('input')); }
+  measured(lens.fov ? `วัดได้ ${lens.fov.toFixed(1)}° วัดซ้ำควรต่างกันไม่เกิน 3°` : 'วัดไม่สำเร็จ คนต้องยืนนิ่ง และมือถือต้องหมุนอยู่กับที่'); $('sheet').open || $('sheet').showModal();
+}
+$('lens').onclick = () => {
+  if (lens) return measured(''); if (!wanted) return measured('เปิดกล้องก่อน'); if (!sensor.live) return measured('เครื่องนี้ไม่มีเซนเซอร์การหมุน หรือยังไม่ได้อนุญาต');
+  measured(''); lens = new LensRun(); sensor.path = []; $('lens').textContent = 'หยุดวัด'; $('sheet').close();
+};
 document.addEventListener('visibilitychange', () => { if (wanted) document.hidden ? stop() : start(); }); // no camera while nobody looks
 $('more').onclick = () => $('sheet').showModal(); $('close').onclick = () => $('sheet').close();
 $('sheet').onclick = e => { if (e.target === $('sheet')) $('sheet').close(); };
@@ -192,5 +214,5 @@ $('file').onchange = async e => {
 new ResizeObserver(settings).observe($('stage')); settings(); choose();
 await use(localStorage.getItem('model') ?? '').catch(e => say('เปิดโมเดลไม่ได้: ' + e.message));
 requestAnimationFrame(loop);
-if (import.meta.env.DEV) window.app = { get before() { return before; }, get f() { return f; }, held, gates, camera, frame, node, renderer, video, get vrm() { return vrm; } }; // for check.mjs
+if (import.meta.env.DEV) window.app = { world, sensor, get before() { return before; }, get f() { return f; }, held, gates, camera, frame, node, renderer, video, get vrm() { return vrm; } }; // for check.mjs
 window.ready = true;

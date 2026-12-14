@@ -20,14 +20,14 @@ function basis(left, up) {
 
 /**
  * @param lm 33 world landmarks {x,y,z,visibility}
- * @param knobs {yawOffset (rad), minVisibility}
+ * @param knobs {yawOffset (rad), minVisibility, upright = away from gravity, as the camera sees it}
  * @returns {{rot: Object<string, Quaternion>, hipHeight: number, legLength: number}}
  *   rot = local rotation per VRM bone; hipHeight / legLength in the subject's metres.
  *   Occluded limbs score 0.1-0.5 but are still estimated well, so only out-of-frame limbs (<0.1) are left out of rot.
  *   world = the same bones as world rotations (solveHand needs the forearm).
  *   Without both ankles the squat depth is unknown, so hipHeight reports standing.
  */
-export function solvePose(lm, { yawOffset = 0, minVisibility = 0.1 } = {}) {
+export function solvePose(lm, { yawOffset = 0, minVisibility = 0.1, upright = new Vector3(0, 1, 0) } = {}) {
   const p = lm.map(toVec);
   if (yawOffset) p.forEach(v => v.applyAxisAngle(new Vector3(0, 1, 0), yawOffset));
   const seen = (...ids) => ids.every(i => (lm[i].visibility ?? 1) >= minVisibility);
@@ -36,9 +36,9 @@ export function solvePose(lm, { yawOffset = 0, minVisibility = 0.1 } = {}) {
 
   const hipMid = mid(p[L.hip], p[L.hip + 1]), shMid = mid(p[L.sh], p[L.sh + 1]);
   // Someone at a desk shows no hips and the estimate can even be upside down: stand upright and face where the shoulders face.
-  const hipsSeen = [L.hip, L.hip + 1].every(i => (lm[i].visibility ?? 1) >= .5), up = hipsSeen ? shMid.clone().sub(hipMid) : new Vector3(0, 1, 0);
+  const hipsSeen = [L.hip, L.hip + 1].every(i => (lm[i].visibility ?? 1) >= .5), up = hipsSeen ? shMid.clone().sub(hipMid) : upright;
   const across = p[L.sh].clone().sub(p[L.sh + 1]);
-  put('hips', null, basis(hipsSeen ? p[L.hip].clone().sub(p[L.hip + 1]) : across.clone().setY(0), up));
+  put('hips', null, basis(hipsSeen ? p[L.hip].clone().sub(p[L.hip + 1]) : across.clone().addScaledVector(up, -across.dot(up)), up));
   const chest = basis(across, up);
   put('spine', 'hips', world.hips.clone().slerp(chest, 0.5));
   put('chest', 'spine', chest);

@@ -1,6 +1,7 @@
 // Where is the camera? Pure math, no DOM. Axes are three.js camera space: x right, y up, looking along -z.
-import { Matrix3, MathUtils, Vector3 } from 'three';
+import { Matrix3, MathUtils, Quaternion, Vector3 } from 'three';
 import { OneEuro } from './solver.js';
+import { Held } from './hold.js';
 
 /** Focal length in frame heights. fovLong = lens angle across the longer side, so it stays the same when the phone is turned. */
 export const focal = (fovLong, w, h) => Math.max(w, h) / h / 2 / Math.tan(MathUtils.degToRad(fovLong) / 2);
@@ -43,4 +44,29 @@ export class ViewFilter {
   side = new OneEuro(2, 4); depth = new OneEuro(.4, .6);
   reset() { for (const f of [this.side, this.depth]) f.x = f.dx = f.t = undefined; }
   filter(v, t) { return new Vector3(...this.side.filter([v.x, v.y], t), this.depth.filter([v.z], t)[0]); }
+}
+
+const SINK = 4, RISE = .5; // seconds; slow down to the floor so that a jump stays a jump, quick out of it
+/**
+ * Camera and avatar in one room: y up, floor at 0. A picture only tells where the avatar is as seen from the camera, and that is always kept exactly;
+ * who of the two moved is the phone's sensors' word. Without sensors the camera stays at the origin.
+ */
+export class World {
+  turn = new Held(new Quaternion(), (a, b, k) => a.slerp(b, k)); // the camera's, drawn as late as everything else
+  camera = new Vector3(); avatar = new Vector3();
+  axes = new Quaternion(); // of the camera that last saw the person: what the solver said is in these, so a lost person stays in the room while the camera turns away
+  #to = new Vector3(); #now = new Vector3(); #back = new Quaternion();
+  /** @param t camera -> avatar (the point it turns about: the hips) in camera axes  @param moving 0..1 how much the phone moves  @param foot height of the lower foot as last drawn, or null */
+  update(dt, t, lost, moving, foot) {
+    this.turn.update(dt); if (!lost) this.axes.copy(this.turn.value);
+    this.#now.copy(t).applyQuaternion(this.axes);
+    if (!lost) this.camera.add(this.#to.sub(this.#now).multiplyScalar(moving));
+    if (foot !== null) this.camera.y -= foot * (1 - Math.exp(-dt / (foot > 0 ? SINK : RISE))); // both move, so the picture does not
+    this.#to.copy(this.#now); this.avatar.copy(this.camera).add(this.#now);
+  }
+  /** Found again: the held place and turn, as the camera sees them from where it looks now. @returns t, or null when that is behind the camera */
+  back(t, hips) {
+    this.#back.copy(this.turn.value).invert().multiply(this.axes); this.axes.copy(this.turn.value);
+    hips.premultiply(this.#back); t.applyQuaternion(this.#back); return t.z < -.1 ? t : null;
+  }
 }

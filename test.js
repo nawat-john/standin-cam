@@ -2,8 +2,10 @@
 import assert from 'node:assert/strict';
 import { Quaternion, Vector3 } from 'three';
 import { OneEuro, gaze, matchHands, solveHand, solvePose } from './solver.js';
-import { anchorWeights, focal, fromView, ray, solvePosition, toView, viewFov } from './camera.js';
+import { World, anchorWeights, focal, fromView, ray, solvePosition, toView, viewFov } from './camera.js';
 import { Gate, Held, jumped } from './hold.js';
+import { Sensor, cameraTurn, phoneTurn } from './sensor.js';
+import { LensRun, lensFrom } from './lens.js';
 
 const PARENT = { spine: 'hips', chest: 'spine', neck: 'chest', head: 'neck' };
 for (const s of ['left', 'right']) Object.assign(PARENT, { [s + 'UpperArm']: 'chest', [s + 'LowerArm']: s + 'UpperArm', [s + 'Hand']: s + 'LowerArm',
@@ -114,4 +116,95 @@ held.set(5, true); let biggest = 0, t90 = 0;
 for (let i = 1; i <= 45; i++) { const v = held.value; held.set(5); held.update(1 / 30); biggest = Math.max(biggest, held.value - v); if (!t90 && held.value > 4.6) t90 = i / 30; if (i === 1) assert.ok(held.value - v < .4, 'starts gently'); }
 assert.ok(biggest < 1.2 && t90 > .2 && t90 < .8, `glides back: largest step ${biggest.toFixed(2)} of 4, 90% after ${t90.toFixed(2)} s`);
 assert.ok(jumped(new Vector3(), new Vector3(1.5, 0, 0), .07) && !jumped(new Vector3(), new Vector3(.2, 0, 0), .07));
+
+// Sensors. World: x right, y up; alpha = 0 looks along -z. Where do the camera and the top of its picture point?
+const looks = (a, b, g, angle = 0, front = false) => { const q = cameraTurn(phoneTurn(a, b, g), angle, front); return [[0, 0, -1], [0, 1, 0], [1, 0, 0]].map(v => new Vector3(...v).applyQuaternion(q)); };
+const c30 = Math.cos(Math.PI / 6);
+for (const [what, args, look, top] of [
+  ['upright, portrait', [0, 90, 0], [0, 0, -1], [0, 1, 0]], ['turned left 90 deg', [90, 90, 0], [-1, 0, 0], [0, 1, 0]],
+  ['30 deg down', [0, 60, 0], [0, -.5, -c30], [0, c30, -.5]], ['30 deg up', [0, 120, 0], [0, .5, -c30], [0, c30, .5]],
+  ['flat on a table', [0, 0, 0], [0, -1, 0], [0, 0, -1]],
+  ['landscape, top to the left', [0, 0, -90, 90], [1, 0, 0], [0, 1, 0]], ['landscape, top to the right', [0, 0, 90, 270], [-1, 0, 0], [0, 1, 0]],
+  ['landscape, 30 deg down', [0, 0, -60, 90], [c30, -.5, 0], [.5, c30, 0]],
+  ['front camera', [0, 90, 0, 0, true], [0, 0, 1], [0, 1, 0]], ['front camera, glass 30 deg up', [0, 60, 0, 0, true], [0, .5, c30], [0, c30, -.5]],
+  ['front camera, landscape', [0, 0, -90, 90, true], [-1, 0, 0], [0, 1, 0]],
+]) { const [l, t, r] = looks(...args); near(l, look, what + ': looks'); near(t, top, what + ': top'); near(r, l.cross(t).toArray(), what + ': right'); }
+
+// A frame gets the turn the phone had when the light came in, and the phone is calm or not.
+const s = new Sensor(), q = new Quaternion(); s.turned(0, null, null, null);
+assert.ok(!s.live && s.at(0, q).angleTo(new Quaternion()) === 0 && s.moving === 0, 'no sensor: nothing turns');
+for (let i = 0; i < 300; i++) s.turned(i * 16, i * .5, 90, 0);
+for (const [t, deg] of [[4000, 125], [4008, 125.25], [4784, 149.5], [9999, 149.5], [3200, 100]]) assert.ok(s.at(t + s.latency, q).angleTo(phoneTurn(deg, 90, 0)) < 1e-3, `history at ${t}`);
+for (let i = 0; i < 60; i++) s.shaken(i * 16, { x: .1, y: -.1, z: .1 }, { alpha: 5, beta: 5, gamma: 0 }); assert.equal(s.moving, 0, 'a hand that stands still');
+s.shaken(1000, { x: 1, y: 1, z: 0 }, null); assert.equal(s.moving, 1); s.shaken(3000, null, null); assert.equal(s.moving, 0);
+
+// The room. seenBy = what the solver would say about a point that is fixed in the room.
+const pan = deg => phoneTurn(deg, 80, 3), inCamera = (w, p) => p.clone().sub(w.camera).applyQuaternion(w.turn.value.clone().invert());
+const run = (w, t, n, lost, moving, foot = () => null) => { for (let i = 0; i < n; i++) w.update(1 / 30, typeof t === 'function' ? t(i) : t, lost, moving, foot(i)); };
+{ // without a sensor: exactly the camera at the origin of before
+  const w = new World(), t = new Vector3(.3, -.8, -3); run(w, t, 30, false, 0); run(w, t, 30, true, 0);
+  assert.ok(w.avatar.equals(t) && w.camera.length() === 0 && w.axes.angleTo(new Quaternion()) === 0);
+}
+{ // whatever the sensor says, the picture is what the solver said; and the room has no jump when still <-> moving flips
+  const w = new World(); let big = 0, old;
+  for (let i = 0; i < 400; i++) {
+    w.turn.set(phoneTurn(i * 3 % 360, 90 + 40 * Math.sin(i / 9), 70 * Math.sin(i / 7)));
+    const t = new Vector3(Math.sin(i / 20), -.8, -3 + .5 * Math.cos(i / 15)); w.update(1 / 30, t, false, i >> 4 & 1, Math.sin(i));
+    assert.ok(inCamera(w, w.avatar).distanceTo(t) < 1e-9, 'picture unchanged');
+  }
+  const v = new World(); v.turn.set(pan(0)); run(v, new Vector3(0, -.8, -3), 60, false, 0); old = [v.camera.clone(), v.avatar.clone()];
+  for (let i = 0; i < 200; i++) { v.update(1 / 30, new Vector3(i * .02, -.8, -3), false, i >> 3 & 1, null); big = Math.max(big, v.camera.distanceTo(old[0]), v.avatar.distanceTo(old[1])); old = [v.camera.clone(), v.avatar.clone()]; }
+  assert.ok(big < .021, `1.99 m in steps of 2 cm, shared: largest step ${big}`);
+  assert.ok(v.camera.length() > .8 && v.avatar.x - v.camera.x > 1.9, 'both of them walked');
+}
+{ // the foot comes down to the floor, a jump stays a jump, a camera that is carried moves and the avatar does not
+  const w = new World(), ankle = -.9; w.turn.set(pan(0)); let hop = 0; const t = new Vector3(0, 0, -3), foot = () => w.avatar.y + ankle + hop; // ankle: joint as seen from the avatar's origin
+  run(w, t, 600, false, 0, foot); assert.ok(Math.abs(foot()) < .02, `on the floor: ${foot()}`);
+  let top = 0; run(w, t, 15, false, 0, i => { hop = .3 * Math.sin(Math.PI * i / 15); top = Math.max(top, foot()); return foot(); }); hop = 0;
+  assert.ok(top > .27 && Math.abs(foot()) < .03, `jump of 30 cm: ${top}, then ${foot()}`);
+  const a = w.avatar.clone(), c = w.camera.clone(); run(w, i => new Vector3(i * .01, 0, -3), 100, false, 1); assert.ok(w.avatar.distanceTo(a) < 1e-9 && w.camera.distanceTo(c) > .9);
+}
+{ // lost: the phone pans 30 deg, the avatar stays in the room and leaves the picture to the right side; found again: no jump
+  const w = new World(), t = new Vector3(.2, -.8, -3), turnOf = new Quaternion(); w.turn.set(pan(0)); run(w, t, 90, false, 0); const a = w.avatar.clone(), h = w.axes.clone();
+  for (let i = 1; i <= 30; i++) { w.turn.set(pan(i)); w.update(1 / 30, t, true, .5, null); } run(w, t, 30, true, 1);
+  assert.ok(w.avatar.distanceTo(a) < 1e-9 && w.camera.length() < 1e-9 && w.axes.angleTo(h) < 1e-6, 'stays where it was');
+  const seen = inCamera(w, a); assert.ok(Math.abs((Math.atan2(seen.x, -seen.z) - Math.atan2(t.x, -t.z)) * 180 / Math.PI - 30) < 2, `camera turned left, so the avatar is 30 deg further right: ${seen.toArray()}`);
+  const there = w.back(t.clone(), turnOf); w.update(1 / 30, there, false, .5, null);
+  assert.ok(there.distanceTo(seen) < 1e-6 && w.avatar.distanceTo(a) < 1e-6 && w.axes.clone().multiply(turnOf).angleTo(h) < 1e-3, 'comes back from where it stood');
+  w.turn.set(pan(200)); run(w, there, 90, true, 0); assert.equal(w.back(there.clone(), turnOf), null, 'behind the camera');
+}
+{ // a close-up without hips, phone tilted 30 deg up: the body hangs along gravity, not along the picture
+  const q = cameraTurn(phoneTurn(40, 120, 0), 0, false), inv = q.clone().invert(), lm = cropped.map(p => { const v = new Vector3(p.x, -p.y, -p.z).applyQuaternion(inv); return { x: v.x, y: -v.y, z: -v.z, visibility: p.visibility }; });
+  const hips = q.clone().multiply(solvePose(lm, { upright: new Vector3(0, 1, 0).applyQuaternion(inv) }).rot.hips);
+  near(new Vector3(0, 1, 0).applyQuaternion(hips), [0, 1, 0], 'upright in the room'); near(new Vector3(0, 0, 1).applyQuaternion(hips), [Math.sin(.5), 0, Math.cos(.5)], 'facing is kept');
+}
+
+// Lens angle. Exact first, then whole measurements with everything that goes wrong in a hand: the lens rides on an arc, the person sways,
+// landmarks are off by .4% here and another .4% there, the gyro and the accelerometer drift. The same seed every time.
+const dummy = [[0, 1.6, .1], [.07, 1.6, 0], [-.07, 1.6, 0], [.18, 1.4, 0], [-.18, 1.4, 0], [.1, .9, 0], [-.1, .9, 0]].map(p => new Vector3(...p)), shot = (q, at, f, w, h) => dummy.map(p => { const v = p.clone().sub(at).applyQuaternion(q.clone().invert()); return { x: .5 + v.x / -v.z * f * h / w, y: .5 - v.y / -v.z * f }; });
+for (const [w, h] of [[480, 640], [640, 480]]) for (const fov of [55, 67, 85]) {
+  const views = [13, -13].map(yaw => { const q = phoneTurn(yaw, 85, 4), at = new Vector3(0, 1.3, 2.5); return { q, pts: shot(q, at, focal(fov, w, h), w, h) }; });
+  assert.ok(Math.abs(lensFrom(...views, new Vector3(), w, h).fov - fov) < .05, `lens ${fov}`);
+}
+let seed = 1; const rnd = () => (seed = seed * 48271 % 2147483647) / 2147483647, g = s => s * Math.sqrt(-2 * Math.log(rnd())) * Math.cos(2 * Math.PI * rnd());
+function measureLens({ fov, arc, far, time, half, deaf }) {
+  const w = 480, h = 640, f = focal(fov, w, h), s = new Sensor(), r = new LensRun(), q = new Quaternion(), away = new Vector3(), tilt = 90 + g(6), roll = g(4), bias = [g(.1), g(.1), g(.1)];
+  let side = 1, start = 0, gyro = 0, off, slope; s.latency = 0; s.path = [];
+  for (let k = 0; k < 3600 && r.fov === null; k++) { // 60 Hz; rest 1.3 s, turn, rest on the other side
+    const t = k / 60; if (!off || t - start > 1.3 + time) { if (off) { start = t; side = -side; gyro += g(.4); } const all = [g(.004), g(.004)]; off = dummy.map(() => [all[0] + g(.004), all[1] + g(.004)]); slope = [g(.05), g(.05), g(.05)]; away.set(g(.02), 0, g(.02)); }
+    const u = Math.min(1, Math.max(0, (t - start - 1.3) / time)), k2 = -2 * half * side * Math.PI / 180, yaw = half * side * (1 - 2 * u ** 3 * (10 - 15 * u + 6 * u * u)), rate = k2 * 30 * (u * (1 - u)) ** 2 / time, push = k2 * (60 * u - 180 * u * u + 120 * u ** 3) / time ** 2;
+    const level = phoneTurn(yaw, 90, 0), ahead = new Vector3(0, 0, -1).applyQuaternion(level), left = new Vector3(-1, 0, 0).applyQuaternion(level);
+    s.turned(t * 1000, yaw + gyro + g(.03), tilt, roll); s.at(t * 1000, q);
+    const a = left.multiplyScalar(arc * push).addScaledVector(ahead, -arc * rate * rate).multiplyScalar(deaf ? 0 : 1).add(new Vector3(...bias.map((b, i) => b + slope[i] * (t - start) + g(.12)))).applyQuaternion(q.clone().invert());
+    s.shaken(t * 1000, a, null); if (k % 4) continue;
+    const pts = shot(phoneTurn(yaw, tilt, roll), ahead.multiplyScalar(arc).add(away).add(new Vector3(0, 1.3, far)), f, w, h), lm = [];
+    [0, 7, 8, 11, 12, 23, 24].forEach((n, i) => { lm[n] = { x: pts[i].x + (off[i][0] + g(.003)) * h / w, y: pts[i].y + off[i][1] + g(.003), visibility: 1 }; });
+    r.see(lm, q, t * 1000, s.path, w, h);
+  }
+  return r.fov ? Math.abs(Math.tan(fov * Math.PI / 360) / Math.tan(r.fov * Math.PI / 360) - 1) * 100 : null;
+}
+const many = o => { const all = Array.from({ length: 150 }, () => { const fov = 55 + 30 * rnd(); return measureLens({ fov, half: fov * .17 + 2 * rnd(), far: 2 + 1.2 * rnd(), time: 1 + rnd(), arc: .5 * rnd(), ...o }); }), ok = all.filter(x => x !== null).sort((a, b) => a - b); return { median: ok[ok.length >> 1], p95: ok[Math.floor(ok.length * .95)], done: ok.length / all.length }; };
+const honest = many({}), deaf = many({ deaf: true, arc: .4 }); if (process.argv.includes('-v')) console.log('lens, % of focal length', honest, 'accelerometer silent', deaf);
+assert.ok(honest.median < 2.5 && honest.p95 < 7 && honest.done > .75, `lens measured: ${JSON.stringify(honest)}`);
+assert.ok(deaf.median > 10, 'and this is why the accelerometer is needed');
 console.log('all OK');
