@@ -4,6 +4,7 @@ import { Quaternion, Vector3 } from 'three';
 import { OneEuro, gaze, matchHands, solveHand, solvePose } from './solver.js';
 import { anchorWeights, focal, fromView, ray, solvePosition, toView, viewFov } from './camera.js';
 import { Gate, Held, jumped } from './hold.js';
+import { Reach, measureArms } from './reach.js';
 
 const PARENT = { spine: 'hips', chest: 'spine', neck: 'chest', head: 'neck' };
 for (const s of ['left', 'right']) Object.assign(PARENT, { [s + 'UpperArm']: 'chest', [s + 'LowerArm']: s + 'UpperArm', [s + 'Hand']: s + 'LowerArm',
@@ -114,4 +115,35 @@ held.set(5, true); let biggest = 0, t90 = 0;
 for (let i = 1; i <= 45; i++) { const v = held.value; held.set(5); held.update(1 / 30); biggest = Math.max(biggest, held.value - v); if (!t90 && held.value > 4.6) t90 = i / 30; if (i === 1) assert.ok(held.value - v < .4, 'starts gently'); }
 assert.ok(biggest < 1.2 && t90 > .2 && t90 < .8, `glides back: largest step ${biggest.toFixed(2)} of 4, 90% after ${t90.toFixed(2)} s`);
 assert.ok(jumped(new Vector3(), new Vector3(1.5, 0, 0), .07) && !jumped(new Vector3(), new Vector3(.2, 0, 0), .07));
+
+// Reach: an avatar of other proportions (narrow, long arms) must put its wrist on the person's, also when the pose model gets the forearm's depth wrong.
+const JOINTS = { hips: [0, .8, 0], spine: [0, .9, 0], chest: [0, 1, 0], leftUpperArm: [.08, 1.1, 0], leftLowerArm: [.28, 1.1, 0], leftHand: [.47, 1.1, 0], rightUpperArm: [-.08, 1.1, 0], rightLowerArm: [-.28, 1.1, 0], rightHand: [-.47, 1.1, 0] };
+const arms = measureArms(b => new Vector3(...JOINTS[b])), lens = { f: focal(67, 480, 640), w: 480, h: 640 };
+const wristOf = (rot, s, k, root) => { const at = new Vector3(), bone = (b, v) => at.add(v.clone().applyQuaternion(worldQ(rot, b)));
+  bone(null, arms[s].hips); bone('hips', arms[s].spine); bone('spine', arms[s].chest); bone('chest', arms[s].shoulder); bone(s + 'UpperArm', new Vector3(k * arms[s].upper, 0, 0)); bone(s + 'LowerArm', new Vector3(k * arms[s].fore, 0, 0)); return at.add(root); };
+const shot = (P, t) => { const x = P.x + t.x, y = -P.y + t.y, z = -P.z + t.z; return { x: .5 + x / -z * lens.f * lens.h / lens.w, y: .5 - y / -z * lens.f, visibility: P.visibility ?? 1 }; };
+/** The person stands at `stand`; the pose model sees the arm as `told`. @returns how far the wrist is off (picture heights), its depth, the pose */
+function reachOnce(r, side, k, truth, told, t, { fist = true, vis = 1 } = {}) {
+  const stand = new Vector3(0, -.45, -.8), root = new Vector3(0, -1.1, -.55), real = person(truth), world = person(told), i = k === 1 ? 15 : 16; real[i].visibility = vis;
+  const image = real.map(p => shot(p, stand)), wrist = real[i], h = hand(k).map(p => ({ x: p.x, y: p.y, z: p.z }));
+  const seen = fist && { lm: h, image: h.map(p => shot({ x: p.x + wrist.x, y: p.y + wrist.y, z: p.z + wrist.z }, stand)) }, solved = solvePose(world), plain = solvePose(world);
+  r.apply(solved, side, arms[side], root, image, world, seen, lens, t);
+  const at = wristOf(solved.rot, side, k, root), p = { x: .5 + at.x / -at.z * lens.f * lens.h / lens.w, y: .5 - at.y / -at.z * lens.f };
+  return { off: Math.hypot((p.x - image[i].x) * lens.w / lens.h, p.y - image[i].y), far: -at.z, solved, plain };
+}
+for (const [side, k] of [['left', 1], ['right', -1]]) {
+  const up = { arm: [.5, -1, 0], fore: [0, 1, 0] }, wrong = { arm: [.5, -1, 0], fore: [0, .6, 1] }; let got; const r = new Reach();
+  for (let i = 0; i < 40; i++) got = reachOnce(r, side, k, up, wrong, i / 25);
+  assert.ok(got.off < .005, `${side} wrist covers the person's: ${got.off}`); assert.ok(got.far > .38, `the hand is not in front of the lens: ${got.far}`);
+  assert.ok(got.solved.world[side + 'Hand'].angleTo(worldQ(got.solved.rot, side + 'Hand')) < 1e-6, 'rot and world agree');
+  for (let i = 40; i < 80; i++) got = reachOnce(r, side, k, up, wrong, i / 25, { vis: .1 });
+  for (const b of ['UpperArm', 'LowerArm']) assert.ok(got.solved.rot[side + b].angleTo(got.plain.rot[side + b]) < .02, 'a wrist nobody sees is left to the solver');
+  // Sweep the straight arm through the end of its reach and out of the picture: no step is much larger than the person's own (1.5 deg).
+  let last = null, most = 0; const sweep = new Reach();
+  for (let i = 0; i < 120; i++) {
+    const a = -1.2 + i * .026, d = [Math.cos(a), Math.sin(a), .2], { solved: { world: q } } = reachOnce(sweep, side, k, { arm: d, fore: d }, { arm: d, fore: d }, i / 25), dirs = ['UpperArm', 'LowerArm'].map(b => new Vector3(k, 0, 0).applyQuaternion(q[side + b]));
+    if (last && i > 12) most = Math.max(most, ...dirs.map((v, j) => v.angleTo(last[j]) * 57.3)); last = dirs;
+  }
+  assert.ok(most < 6, `the arm does not snap: ${most.toFixed(1)} deg in one step`);
+}
 console.log('all OK');

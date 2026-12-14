@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { FINGER_BONES, OneEuro, gaze, matchHands, solveHand, solvePose } from './solver.js';
 import { ViewFilter, anchorWeights, focal, fromView, ray, solvePosition, toView, viewFov } from './camera.js';
 import { Gate, Held, jumped } from './hold.js';
+import { Reach, measureArms } from './reach.js';
 import * as models from './models.js';
 
 const $ = id => document.getElementById(id), video = $('video'), say = t => { $('status').textContent = t; $('status').hidden = !t; };
@@ -42,7 +43,7 @@ const turnTo = (a, b, k) => a.slerp(b, k), slide = (a, b, k) => a.lerp(b, k), nu
 const held = { bones: {}, face: Object.fromEntries([...Object.keys(FACE), 'lookX', 'lookY'].map(n => [n, new Held(0, number)])), place: new Held(toView(new THREE.Vector3(0, -.8, -3)), slide) };
 for (const b of BONES) held.bones[b] = new Held(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), REST[b] ?? 0), turnTo);
 
-let vrm, fingerRest, old; // old: VRM 0.x, whose bones are turned 180 deg about y
+let vrm, fingerRest, arms, old; // old: VRM 0.x, whose bones are turned 180 deg about y
 const turned = v => old ? v.set(-v.x, v.y, -v.z) : v, node = b => vrm.humanoid.getNormalizedBoneNode(b);
 async function wear(blob) {
   if (vrm) { models.dispose(vrm); vrm = null; } // free the old one first: two at once may not fit
@@ -52,6 +53,7 @@ async function wear(blob) {
     const tip = node(b)?.children.find(c => c.position.lengthSq() > 1e-8);
     fingerRest[b] = tip ? turned(tip.position.clone().normalize()) : fingerRest[b.replace('Distal', /Thumb/.test(b) ? 'Proximal' : 'Intermediate')];
   }
+  arms = measureArms(b => (node(b) ?? node('spine')).getWorldPosition(new THREE.Vector3()).sub(vrm.scene.position));
   scene.add(vrm.scene); pose(); vrm.scene.updateMatrixWorld(true); vrm.springBoneManager?.setInitState(); vrm.springBoneManager?.reset();
 }
 function pose() {
@@ -61,7 +63,7 @@ function pose() {
 
 // ---- one detection ----
 const bodyFilter = new OneEuro(), viewFilter = new ViewFilter(), handFilter = { left: new OneEuro(2, 1), right: new OneEuro(2, 1) };
-const gates = { body: new Gate(), left: new Gate(), right: new Gate(), face: new Gate() }, hand = {}; // hand[side] = {lm, roll}
+const gates = { body: new Gate(), left: new Gate(), right: new Gate(), face: new Gate() }, hand = {}, reach = { left: new Reach(), right: new Reach() }; // hand[side] = {lm, image, roll}
 const forget = f => { f.x = f.dx = f.t = undefined; }; // whatever comes back must not be averaged with the old place
 let before = null, stats = { n: 0, took: 0, since: performance.now() };
 
@@ -88,9 +90,9 @@ function detected({ pose: lm, world, face, hands, ms }) {
     trust = gates.body.see(!!place); if (place) before = { place, t, lm };
     if (trust === 'ok' || trust === 'back') {
       if (trust === 'back') viewFilter.reset();
-      if (hands) { const found = matchHands(hands.image, lm); for (const s of ['left', 'right']) seeHand(s, hands.world[found[s]], t); }
-      for (const s of ['left', 'right']) wearHand(s, solved);
-      held.place.set(viewFilter.filter(toView(place), t), trust === 'back');
+      if (hands) { const found = matchHands(hands.image, lm); for (const s of ['left', 'right']) seeHand(s, hands.world[found[s]], hands.image[found[s]], t); }
+      const view = viewFilter.filter(toView(place), t), lens = { f, ...frame }; held.place.set(view, trust === 'back');
+      for (const s of ['left', 'right']) { reach[s].apply(solved, s, arms[s], fromView(view), lm, world, hand[s]?.lm && hand[s], lens, t); wearHand(s, solved); }
       for (const b of BONES) if (solved.rot[b]) held.bones[b].set(solved.rot[b], trust === 'back' || solved.glide?.includes(b));
     }
   } else { trust = gates.body.see(false); before = null; }
@@ -104,10 +106,10 @@ function detected({ pose: lm, world, face, hands, ms }) {
   }
   return trust;
 }
-function seeHand(s, lm, t) {
+function seeHand(s, lm, image, t) {
   const g = gates[s].see(!!lm); if (g === 'lost' || g === 'wait') { hand[s] && (hand[s].lm = null); return forget(handFilter[s]); }
   const x = handFilter[s].filter(lm.flatMap(p => [p.x, p.y, p.z]), t);
-  hand[s] = { lm: Array.from({ length: 21 }, (_, i) => ({ x: x[3 * i], y: x[3 * i + 1], z: x[3 * i + 2] })), glide: g === 'back' };
+  hand[s] = { lm: Array.from({ length: 21 }, (_, i) => ({ x: x[3 * i], y: x[3 * i + 1], z: x[3 * i + 2] })), image, glide: g === 'back' };
 }
 /** Adds the fine hand to a body pose. Hands are looked at every other time, so the last one is used again; a lost hand keeps its shape and twist. */
 function wearHand(s, solved) {
