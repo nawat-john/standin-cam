@@ -4,6 +4,7 @@ import { Quaternion, Vector3 } from 'three';
 import { OneEuro, gaze, matchHands, solveHand, solvePose } from './solver.js';
 import { anchorWeights, focal, fromView, ray, solvePosition, toView, viewFov } from './camera.js';
 import { Gate, Held, jumped } from './hold.js';
+import { Detector, Plan, RULES } from './cleaner.js';
 
 const PARENT = { spine: 'hips', chest: 'spine', neck: 'chest', head: 'neck' };
 for (const s of ['left', 'right']) Object.assign(PARENT, { [s + 'UpperArm']: 'chest', [s + 'LowerArm']: s + 'UpperArm', [s + 'Hand']: s + 'LowerArm',
@@ -114,4 +115,27 @@ held.set(5, true); let biggest = 0, t90 = 0;
 for (let i = 1; i <= 45; i++) { const v = held.value; held.set(5); held.update(1 / 30); biggest = Math.max(biggest, held.value - v); if (!t90 && held.value > 4.6) t90 = i / 30; if (i === 1) assert.ok(held.value - v < .4, 'starts gently'); }
 assert.ok(biggest < 1.2 && t90 > .2 && t90 < .8, `glides back: largest step ${biggest.toFixed(2)} of 4, 90% after ${t90.toFixed(2)} s`);
 assert.ok(jumped(new Vector3(), new Vector3(1.5, 0, 0), .07) && !jumped(new Vector3(), new Vector3(.2, 0, 0), .07));
+
+// Cleaner: replace the worker when it has grown or is old, sooner while nobody is tracked; give up after a few failures in a row.
+const plan = new Plan(); plan.begin(0);
+assert.equal(plan.due(1, 100, true), '', 'loading is not growth'); assert.equal(plan.due(RULES.warm, 110, true), '');
+assert.equal(plan.due(99, 110 + RULES.grown + 1, false), '', 'someone is in the picture: wait'); assert.equal(plan.due(99, 110 + RULES.grown + 1, true), 'grown'); assert.equal(plan.due(99, 110 + RULES.most + 1, false), 'grown');
+assert.equal(plan.due(RULES.old + 1, 110, false), ''); assert.equal(plan.due(RULES.old + 1, 110, true), 'old'); assert.equal(plan.due(RULES.oldest + 1, 110, false), 'old');
+assert.deepEqual(Array.from({ length: RULES.tries + 1 }, () => plan.failed()), [1, 2, 4, 8, 16, null]);
+plan.begin(0); plan.due(RULES.healthy + 1, 0, false); assert.equal(plan.failed(), 1, 'after a good minute it counts from the start');
+
+// Every bitmap is closed or handed over, whatever happens to the worker meanwhile.
+const made = [], bitmaps = [], bitmap = () => { const b = { open: true, close() { b.open = false; } }; bitmaps.push(b); return b; }; let cameraOn = true;
+globalThis.createImageBitmap = async () => { if (!cameraOn) throw new Error('no picture'); return bitmap(); };
+const boss = new Detector(() => { const w = { sent: [], postMessage(m) { w.sent.push(m); }, terminate() { w.dead = true; } }; made.push(w); return w; }, { ready() {}, gone() {}, failed() {}, result(d) { if (d.bad) throw new Error('bad'); } });
+const answer = (w, data) => w.onmessage({ data: { mb: 1, ...data } });
+boss.want({ face: true, hand: true }); assert.equal(made.length, 0, 'nothing starts by itself'); boss.start(); boss.start(); assert.equal(made.length, 1);
+assert.ok(!boss.free); answer(made[0], { ready: true }); assert.ok(boss.free && boss.ready);
+await boss.see(null, 1); assert.ok(!boss.free); answer(made[0], { frame: bitmaps[0] }); assert.ok(boss.free && !bitmaps[0].open, 'shown, then closed');
+await boss.see(null, 2); assert.throws(() => answer(made[0], { frame: bitmaps[1], bad: true })); assert.ok(boss.free && !bitmaps[1].open, 'closed although drawing failed');
+cameraOn = false; await boss.see(null, 3); assert.ok(boss.free, 'no picture: the next one may come'); cameraOn = true;
+const late = boss.see(null, 4); boss.want({ face: false, hand: true }); await late; assert.ok(made[0].dead && made.length === 2 && !bitmaps[2].open, 'face off = new worker; the picture for the old one is closed');
+answer(made[0], { frame: bitmaps[2] }); assert.ok(!boss.free, 'the old worker has nothing to say');
+boss.want({ face: true, hand: true }); assert.equal(made.length, 2, 'face on = same worker'); answer(made[1], { ready: true }); assert.ok(!boss.free, 'still loading the face'); answer(made[1], { ready: true }); assert.ok(boss.free);
+boss.stop(); assert.ok(made[1].dead && !boss.free && boss.worker === null);
 console.log('all OK');

@@ -1,5 +1,5 @@
 // MediaPipe away from the page's thread, so drawing stays smooth while it thinks.
-// in: {on: {face, hand}} | {frame: ImageBitmap, ms}   out: {ready} | {frame, pose, world, face?, hands?, took} | {error}
+// in: {on: {face, hand}} | {frame: ImageBitmap, ms}   out: {ready, mb} | {frame, pose, world, face?, hands?, took, mb} | {error}   mb = WASM memory
 import { FaceLandmarker, FilesetResolver, HandLandmarker, PoseLandmarker } from '@mediapipe/tasks-vision';
 
 const root = new URL(import.meta.env.DEV ? '/' : '../', import.meta.url).href; // the built worker sits in assets/
@@ -11,24 +11,26 @@ const make = {
   face: async o => FaceLandmarker.createFromOptions(await files, { ...o, outputFaceBlendshapes: true }),
   hand: async o => HandLandmarker.createFromOptions(await files, { ...o, numHands: 2 }),
 };
-const tasks = {};
-async function want(name, on) { // a task that is switched off gives its memory back
-  if (!on) { tasks[name]?.close(); delete tasks[name]; return; }
+const tasks = {}, wasm = {};
+async function want(name) { // switching off = a new worker, see cleaner.js
   if (tasks[name]) return;
-  self.ModuleFactory = await factory;
-  tasks[name] = await make[name]({ baseOptions: { modelAssetPath: `${root}models/${name === 'pose' ? 'pose_full' : name}.task`, delegate: 'GPU' }, runningMode: 'VIDEO' });
+  const f = await factory; self.ModuleFactory = async o => wasm[name] = await f(o);
+  const canvas = new OffscreenCanvas(1, 1); canvas.addEventListener('webglcontextlost', () => postMessage({ error: 'WebGL context lost' })); // MediaPipe itself goes on in silence
+  tasks[name] = await make[name]({ baseOptions: { modelAssetPath: `${root}models/${name === 'pose' ? 'pose_full' : name}.task`, delegate: 'GPU' }, runningMode: 'VIDEO', canvas });
+  wasm[name].FS_empty?.('/model.dat'); // the graph has its own copy of the model by now (setup.mjs adds this function)
 }
+const mb = () => Object.values(wasm).reduce((n, m) => n + m.HEAPU8.buffer.byteLength, 0) / 1e6;
 
 let turn = 0, queue = Promise.resolve();
 const run = { // pose every time; face and hands take turns
-  face: (f, ms) => ({ face: tasks.face.detectForVideo(f, ms).faceBlendshapes?.[0]?.categories ?? null }),
+  face: (f, ms) => { const c = tasks.face.detectForVideo(f, ms).faceBlendshapes?.[0]?.categories; return { face: c ? Object.fromEntries(c.map(x => [x.categoryName, x.score])) : null }; }, // {name: score}
   hand: (f, ms) => { const r = tasks.hand.detectForVideo(f, ms); return { hands: { image: r.landmarks, world: r.worldLandmarks } }; },
 };
 async function handle({ on, frame, ms }) {
-  if (on) { await want('pose', true); await want('face', on.face); await want('hand', on.hand); return postMessage({ ready: true }); }
+  if (on) { await want('pose'); if (on.face) await want('face'); if (on.hand) await want('hand'); return postMessage({ ready: true, mb: mb() }); }
   const t0 = performance.now(), r = tasks.pose.detectForVideo(frame, ms), out = { pose: r.landmarks[0] ?? null, world: r.worldLandmarks[0] ?? null };
   const extra = ['face', 'hand'].filter(n => tasks[n]);
   if (extra.length) Object.assign(out, run[extra[turn++ % extra.length]](frame, ms));
-  postMessage({ ...out, frame, took: performance.now() - t0 }, [frame]); // the frame goes back, so the picture shown is the one that was measured
+  postMessage({ ...out, frame, took: performance.now() - t0, mb: mb() }, [frame]); // the frame goes back, so the picture shown is the one that was measured
 }
 onmessage = e => { queue = queue.then(() => handle(e.data)).catch(err => { e.data.frame?.close(); postMessage({ error: String(err?.message ?? err) }); }); };

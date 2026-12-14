@@ -3,10 +3,12 @@ import * as THREE from 'three';
 import { FINGER_BONES, OneEuro, gaze, matchHands, solveHand, solvePose } from './solver.js';
 import { ViewFilter, anchorWeights, focal, fromView, ray, solvePosition, toView, viewFov } from './camera.js';
 import { Gate, Held, jumped } from './hold.js';
+import { Detector } from './cleaner.js';
 import * as models from './models.js';
 
 const $ = id => document.getElementById(id), video = $('video'), say = t => { $('status').textContent = t; $('status').hidden = !t; };
 const FPS = 30, PIXELS = 1.5; // enough for a phone screen; more costs memory and heat
+const HEAVY = 10e6; // bytes of a .vrm whose loading peak should not meet the detection worker
 for (const id of ['color', 'real', 'face', 'hand', 'fov', 'cutoff']) { // settings survive a restart
   const el = $(id), k = el.type === 'checkbox' ? 'checked' : 'value', old = localStorage.getItem(id);
   if (old !== null) el[k] = k === 'checked' ? old === 'true' : old;
@@ -15,7 +17,11 @@ for (const id of ['color', 'real', 'face', 'hand', 'fov', 'cutoff']) { // settin
 
 // ---- scene: empty, one colour ----
 const renderer = new THREE.WebGLRenderer({ canvas: $('view'), antialias: true, alpha: true }); renderer.setPixelRatio(Math.min(devicePixelRatio, PIXELS));
-$('view').addEventListener('webglcontextlost', () => location.reload()); // pictures are not kept in RAM, so start over
+$('view').addEventListener('webglcontextlost', () => { // pictures are not kept in RAM, so start over; but not in the background, and not for ever
+  if (Date.now() - Number(sessionStorage.getItem('lost')) < 60000) { quit(); return say('หน่วยความจำการ์ดจอไม่พอ ลองปิดจับนิ้วมือหรือใช้โมเดลที่เล็กลง แล้วเปิดหน้านี้ใหม่'); }
+  sessionStorage.setItem('lost', Date.now()); if (wanted) sessionStorage.setItem('resume', 1);
+  if (document.hidden) document.addEventListener('visibilitychange', () => location.reload(), { once: true }); else location.reload();
+});
 const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1, .05, 60);
 scene.add(new THREE.HemisphereLight(0xffffff, 0x8888aa, 2)); const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(1, 2, 3); scene.add(sun);
 const frame = { w: 480, h: 640 }; let f = 1;
@@ -44,7 +50,12 @@ for (const b of BONES) held.bones[b] = new Held(new THREE.Quaternion().setFromAx
 
 let vrm, fingerRest, old; // old: VRM 0.x, whose bones are turned 180 deg about y
 const turned = v => old ? v.set(-v.x, v.y, -v.z) : v, node = b => vrm.humanoid.getNormalizedBoneNode(b);
-async function wear(blob) {
+let wearing = Promise.resolve();
+const wear = blob => wearing = wearing.catch(() => {}).then(async () => { // one after another: quick changes must not leave two avatars in the scene
+  const rest = blob.size > HEAVY && crew.worker; if (rest) crew.rest(); // large pictures are unpacked whole before they shrink: make room for that
+  try { await putOn(blob); } finally { if (rest && wanted && !document.hidden) crew.start(); }
+});
+async function putOn(blob) {
   if (vrm) { models.dispose(vrm); vrm = null; } // free the old one first: two at once may not fit
   const next = await models.load(blob, renderer); old = next.meta?.metaVersion === '0'; vrm = next;
   fingerRest = {}; // direction of every finger bone in the T-pose; a fingertip has no child bone, so it continues the one before
@@ -97,7 +108,7 @@ function detected({ pose: lm, world, face, hands, ms }) {
   if (face !== undefined) {
     const g = gates.face.see(!!face);
     if (g === 'ok' || g === 'back') {
-      const b = Object.fromEntries(face.map(x => [x.categoryName, x.score])), look = gaze(b);
+      const b = face, look = gaze(b);
       for (const n in FACE) held.face[n].set(FACE[n](b), g === 'back');
       held.face.lookX.set(THREE.MathUtils.clamp(look.x, -1, 1) * 90, g === 'back'); held.face.lookY.set(THREE.MathUtils.clamp(look.y, -1, 1) * 90, g === 'back');
     } else if (g === 'lost') { held.face.blinkLeft.set(0); held.face.blinkRight.set(0); } // hold the look, but not closed eyes
@@ -119,30 +130,36 @@ function wearHand(s, solved) {
 }
 
 // ---- worker ----
-const worker = new Worker(new URL('./detect.worker.js', import.meta.url), { type: 'module' }); let busy = true, ready = false, lastMs = 0;
-const ctx = $('cam').getContext('2d');
-worker.onerror = e => say('ตัวจับภาพเปิดไม่ได้: ' + (e.message ?? ''));
-worker.onmessage = ({ data: d }) => {
-  busy = false; if (d.error) return say('จับภาพไม่ได้: ' + d.error); if (d.ready) { ready = true; return say(''); }
+const ctx = $('cam').getContext('2d'); let lastMs = 0;
+const crew = new Detector(() => new Worker(new URL('./detect.worker.js', import.meta.url), { type: 'module' }), {
+  ready: () => say(''), result: seen,
+  gone: () => { for (const g of Object.values(gates)) g.see(false); }, // hold, and glide to wherever the person is by then
+  failed: (e, again) => { if (!again) quit(); say('จับภาพไม่ได้: ' + e + (again ? ' กำลังลองใหม่…' : '')); },
+});
+function seen(d) {
   const trust = detected({ ...d, ms: lastMs }), c = $('cam');
   if (c.width !== d.frame.width || c.height !== d.frame.height) { c.width = d.frame.width; c.height = d.frame.height; }
-  ctx.drawImage(d.frame, 0, 0); d.frame.close();
+  ctx.drawImage(d.frame, 0, 0);
   if (d.pose && !$('real').checked) { ctx.fillStyle = '#ffb454'; for (const p of d.pose) if (p.visibility > .5) ctx.fillRect(p.x * c.width - 5, p.y * c.height - 5, 10, 10); }
   if (video.srcObject || video.src) say(trust !== 'lost' ? '' : gates.body.ever ? 'มองไม่เห็นตัวคน ค้างท่าไว้' : 'ยืนให้เห็นไหล่ทั้งสองข้างในภาพ');
   stats.n++; stats.took += d.took; const s = (performance.now() - stats.since) / 1000;
-  if (s > 2) { $('stats').textContent = `จับภาพ ${(stats.n / s).toFixed(0)} ครั้ง/วินาที · ${(stats.took / stats.n).toFixed(0)} ms · วาด ${(stats.drawn / s).toFixed(0)} fps`; stats = { n: 0, took: 0, drawn: 0, since: performance.now() }; }
-};
-const choose = () => { worker.postMessage({ on: { face: $('face').checked, hand: $('hand').checked } }); if (!$('hand').checked) for (const s of ['left', 'right']) if (hand[s]) hand[s].lm = null; };
+  if (s > 2) {
+    const page = performance.memory?.usedJSHeapSize; // Chrome only; a page cannot see the worker's own heap or the GPU
+    $('stats').textContent = `จับภาพ ${(stats.n / s).toFixed(0)} ครั้ง/วินาที · ${(stats.took / stats.n).toFixed(0)} ms · วาด ${(stats.drawn / s).toFixed(0)} fps · RAM ตัวจับภาพ ${d.mb.toFixed(0)} MB${page ? ` หน้าเว็บ ${(page / 1e6).toFixed(0)} MB` : ''} (ไม่รวมการ์ดจอ)`;
+    stats = { n: 0, took: 0, drawn: 0, since: performance.now() };
+  }
+}
+const choose = () => { crew.want({ face: $('face').checked, hand: $('hand').checked }); if (!$('hand').checked) for (const s of ['left', 'right']) if (hand[s]) hand[s].lm = null; };
 async function look() {
-  if (busy || video.readyState < 2 || video.paused) return; busy = true;
+  if (video.readyState < 2 || video.paused) return; crew.tend(!gates.body.open); if (!crew.free) return;
   const { videoWidth: w, videoHeight: h } = video; if (w !== frame.w || h !== frame.h) { Object.assign(frame, { w, h }); settings(); }
-  const bitmap = await createImageBitmap(video); lastMs = Math.max(performance.now(), lastMs + 1); worker.postMessage({ frame: bitmap, ms: lastMs }, [bitmap]);
+  lastMs = Math.max(performance.now(), lastMs + 1); await crew.see(video, lastMs);
 }
 
 // ---- drawing ----
-let last = 0;
+let last = 0; const moving = [held.place, ...Object.values(held.bones), ...Object.values(held.face)];
 function step(dt) {
-  for (const h of [held.place, ...Object.values(held.bones), ...Object.values(held.face)]) h.update(dt);
+  for (const h of moving) h.update(dt);
   pose(); for (const n in FACE) vrm.expressionManager?.setValue(n, held.face[n].value);
   if (vrm.lookAt) { vrm.lookAt.yaw = held.face.lookX.value; vrm.lookAt.pitch = held.face.lookY.value; }
   const d = Math.min(dt, .25), n = Math.max(1, Math.ceil(d * 60)); for (let i = 0; i < n; i++) vrm.update(d / n); // springs need short steps
@@ -155,19 +172,22 @@ function loop(now) {
 
 // ---- buttons ----
 let facing = localStorage.getItem('facing') ?? 'user', wanted = false, awake;
-function stop() { for (const t of video.srcObject?.getTracks() ?? []) t.stop(); video.srcObject = null; }
+let opening = 0; const end = stream => { for (const t of stream?.getTracks() ?? []) t.stop(); };
+function stop() { opening++; end(video.srcObject); video.srcObject = null; awake?.release(); awake = null; }
 async function start() {
-  stop(); say('กำลังเปิดกล้อง…');
+  stop(); say('กำลังเปิดกล้อง…'); crew.start(); const me = opening;
   try {
-    video.srcObject = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } });
-    await video.play(); wanted = true; $('cam').hidden = false; if (!ready) say('กำลังเตรียมตัวจับภาพ ครั้งแรกใช้เวลาสักครู่…'); $('start').textContent = 'ปิดกล้อง';
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } } });
+    if (me !== opening) return end(stream); video.srcObject = stream; // stopped or started again meanwhile: no camera may stay on
+    await video.play(); wanted = true; $('cam').hidden = false; if (!crew.ready) say('กำลังเตรียมตัวจับภาพ ครั้งแรกใช้เวลาสักครู่…'); $('start').textContent = 'ปิดกล้อง';
     for (const el of [$('stage'), $('cam')]) el.classList.toggle('mirror', facing === 'user');
-    awake = await navigator.wakeLock?.request('screen').catch(() => null);
-  } catch (e) { wanted = false; say(e.name === 'NotAllowedError' ? 'ยังไม่ได้อนุญาตให้ใช้กล้อง เปิดสิทธิ์กล้องแล้วลองอีกครั้ง' : 'เปิดกล้องไม่ได้: ' + e.message); }
+    const lock = await navigator.wakeLock?.request('screen').catch(() => null); if (me === opening) awake = lock; else lock?.release();
+  } catch (e) { if (me !== opening) return; wanted = false; say(e.name === 'NotAllowedError' ? 'ยังไม่ได้อนุญาตให้ใช้กล้อง เปิดสิทธิ์กล้องแล้วลองอีกครั้ง' : 'เปิดกล้องไม่ได้: ' + e.message); }
 }
-$('start').onclick = () => { if (!wanted) return start(); wanted = false; stop(); awake?.release(); $('cam').hidden = true; $('start').textContent = 'เปิดกล้อง'; say(''); };
+function quit() { wanted = false; stop(); crew.stop(); $('cam').hidden = true; $('start').textContent = 'เปิดกล้อง'; say(''); }
+$('start').onclick = () => wanted ? quit() : start();
 $('flip').onclick = () => { facing = facing === 'user' ? 'environment' : 'user'; localStorage.setItem('facing', facing); if (wanted) start(); };
-document.addEventListener('visibilitychange', () => { if (wanted) document.hidden ? stop() : start(); }); // no camera while nobody looks
+document.addEventListener('visibilitychange', () => { if (document.hidden) { stop(); crew.stop(); } else if (wanted) start(); }); // no camera and no detection while nobody looks: Android ends the biggest page first
 $('more').onclick = () => $('sheet').showModal(); $('close').onclick = () => $('sheet').close();
 $('sheet').onclick = e => { if (e.target === $('sheet')) $('sheet').close(); };
 $('face').onchange = $('hand').onchange = choose;
@@ -191,6 +211,8 @@ $('file').onchange = async e => {
 
 new ResizeObserver(settings).observe($('stage')); settings(); choose();
 await use(localStorage.getItem('model') ?? '').catch(e => say('เปิดโมเดลไม่ได้: ' + e.message));
+if (sessionStorage.getItem('resume')) { sessionStorage.removeItem('resume'); start(); } else if (!document.hidden) crew.start(); // after the avatar: both at once is the highest peak
 requestAnimationFrame(loop);
 if (import.meta.env.DEV) window.app = { get before() { return before; }, get f() { return f; }, held, gates, camera, frame, node, renderer, video, get vrm() { return vrm; } }; // for check.mjs
+if (import.meta.env.DEV) window.crew = crew;
 window.ready = true;
