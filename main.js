@@ -14,7 +14,7 @@ import * as shots from './record.js'; import { Quality } from './quality.js'; im
 const $ = id => document.getElementById(id), video = $('video'), say = t => { if ($('status').textContent !== t) $('status').textContent = t; $('status').hidden = !t; }; // a screen reader repeats every change
 const FPS = 30, quality = new Quality(); // at most 1.5 pixels per CSS pixel: more costs memory and heat
 const HEAVY = 10e6; // bytes of a .vrm whose loading peak should not meet the detection worker
-for (const id of ['color', 'real', 'face', 'hand', 'cutoff']) { // settings survive a restart
+for (const id of ['color', 'real', 'apart', 'face', 'hand', 'cutoff']) { // settings survive a restart
   const el = $(id), k = el.type === 'checkbox' ? 'checked' : 'value', old = localStorage.getItem(id);
   if (old !== null) el[k] = k === 'checked' ? old === 'true' : old;
   el.addEventListener('input', () => { localStorage.setItem(id, el[k]); settings(); });
@@ -84,33 +84,47 @@ const gates = { body: new Gate(), left: new Gate(), right: new Gate(), face: new
 const forget = f => { f.x = f.dx = f.t = undefined; }; // whatever comes back must not be averaged with the old place
 let before = null, stats = { n: 0, took: 0, since: performance.now() };
 
-/** Where the avatar must stand so that its joints cover the person's. Uses the avatar's own joints, so its size does not matter. */
-function locate(rot, lm, linked) {
+const sizeFilter = new OneEuro(.3, .3);
+/**
+ * Where the avatar must stand so that its joints cover the person's. Uses the avatar's own joints, so its size does not matter.
+ * apart: then as far from the camera as the person really is, by MediaPipe's size of a person in metres. A smaller avatar is drawn smaller, about the middle of its anchors.
+ * @returns {at, k: how many times farther than covering, c: the anchors' middle in the picture}, or null
+ */
+function locate(rot, lm, body, linked, t) {
   const saved = BONES.map(b => node(b)?.quaternion.clone());
   for (const b of BONES) { const n = node(b), q = rot[b] ?? held.bones[b].target ?? held.bones[b].value; if (n) old ? n.quaternion.set(-q.x, q.y, -q.z, q.w) : n.quaternion.copy(q); }
   vrm.humanoid.normalizedHumanBonesRoot.updateWorldMatrix(true, true);
   const w = anchorWeights(lm, linked), points = Object.entries(ANCHORS).flatMap(([i, b]) => {
-    const n = node(b); return n && w[i] > 0 ? [{ P: n.getWorldPosition(new THREE.Vector3()).sub(vrm.scene.position), ...ray(lm[i], f, frame.w, frame.h), w: w[i] }] : [];
+    const n = node(b); return n && w[i] > 0 ? [{ i, P: n.getWorldPosition(new THREE.Vector3()).sub(vrm.scene.position), ...ray(lm[i], f, frame.w, frame.h), w: w[i] }] : [];
   });
+  const shoulders = ['leftUpperArm', 'rightUpperArm'].reduce((z, b) => z + node(b).getWorldPosition(new THREE.Vector3()).z - vrm.scene.position.z, 0) / 2;
   BONES.forEach((b, i) => saved[i] && node(b).quaternion.copy(saved[i]));
-  return solvePosition(points);
+  const at = solvePosition(points); if (!at) return null; if (!$('apart').checked) return { at, k: 1 };
+  const mid = ps => ps.reduce((m, p) => m.addScaledVector(p.P, p.w), new THREE.Vector3()).divideScalar(ps.reduce((n, p) => n + p.w, 0));
+  const person = points.map(p => { const q = body[p.i]; return { ...p, P: new THREE.Vector3(q.x, -q.y, -q.z) }; }), them = solvePosition(person), m = mid(points);
+  if (!them) return { at, k: 1 };
+  const own = (body[11].z + body[12].z) / 2 - them.z, its = -shoulders - at.z; // distance of the shoulders: how far away somebody feels
+  const c = m.clone().add(at), k = Math.exp(sizeFilter.filter([Math.log(THREE.MathUtils.clamp(own / its, .5, 3))], t)[0]);
+  return { at: c.clone().multiplyScalar(k).sub(m), k, c: { x: .5 + c.x / -c.z * f * frame.h / frame.w, y: .5 - c.y / -c.z * f } };
 }
+/** The picture as the avatar sees it: shrunk by k about c, so that hands reach for where the person's are, at the avatar's size. */
+const shrink = (lm, { k, c }) => k === 1 ? lm : lm.map(p => ({ ...p, x: c.x + (p.x - c.x) / k, y: c.y + (p.y - c.y) / k }));
 
 function detected({ pose: lm, world: body, linked, face, hands, ms }) {
   const t = ms / 1000; let trust, place;
   world.turn.set(sensor.at(ms, aim)); if (lens) measure(linked ? null : lm, ms);
   if (lm && vrm) {
-    if (!gates.body.open) forget(bodyFilter);
+    if (!gates.body.open) { forget(bodyFilter); forget(sizeFilter); }
     const flat = bodyFilter.filter(body.flatMap(p => [p.x, p.y, p.z]), t);
     const solved = solvePose(body.map((p, i) => ({ x: flat[3 * i], y: flat[3 * i + 1], z: flat[3 * i + 2], visibility: p.visibility })), { upright: new THREE.Vector3(0, 1, 0).applyQuaternion(aim.clone().invert()) });
-    place = locate(solved.rot, lm, linked); const at = place?.clone().add(hip).applyQuaternion(aim); // in the room, or a quick pan looks like a jump
+    const spot = locate(solved.rot, lm, body, linked, t); place = spot?.at; const at = place?.clone().add(hip).applyQuaternion(aim); // in the room, or a quick pan looks like a jump
     if (place && before && jumped(at, before.at, t - before.t)) gates.body.see(false);
     trust = gates.body.see(!!place); const swap = !!before && before.linked !== linked; if (place) before = { at, t, lm, linked }; // swap: arms now come from memory, or no longer
     if (trust === 'ok' || trust === 'back') {
       if (trust === 'back') { viewFilter.reset(); const p = world.back(fromView(held.place.value).add(hip), held.bones.hips.value); held.place.value = toView(p?.sub(hip) ?? place); }
       if (hands) { const found = matchHands(hands.image, lm); for (const s of ['left', 'right']) seeHand(s, hands.world[found[s]], hands.image[found[s]], t); }
       const view = viewFilter.filter(toView(place), t), glass = { f, ...frame }; held.place.set(view, trust === 'back');
-      for (const s of ['left', 'right']) { reach[s].apply(solved, s, arms[s], fromView(view), lm, body, hand[s]?.lm && hand[s], glass, t); wearHand(s, solved); }
+      for (const s of ['left', 'right']) { reach[s].apply(solved, s, arms[s], fromView(view), shrink(lm, spot), body, hand[s]?.lm && { ...hand[s], image: shrink(hand[s].image, spot) }, glass, t); wearHand(s, solved); }
       for (const b of BONES) if (solved.rot[b]) held.bones[b].set(solved.rot[b], trust === 'back' || swap || solved.glide?.includes(b));
     }
   } else { trust = gates.body.see(false); before = null; }

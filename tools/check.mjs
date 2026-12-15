@@ -25,7 +25,7 @@ async function memory() {
 try {
   const page = await browser.newPage(), text = id => page.$eval('#' + id, e => e.textContent);
   page.on('pageerror', e => console.error('PAGE', e.message)); page.on('response', r => r.status() >= 400 && !r.url().endsWith('favicon.ico') && console.error(r.status(), r.url()));
-  await page.evaluateOnNewDocument(off => { for (const id of off) localStorage.setItem(id, 'false'); }, flags.off?.split(',') ?? []);
+  await page.evaluateOnNewDocument(off => { for (const id of off) localStorage.setItem(id, 'false'); }, [...flags.off?.split(',') ?? [], ...mode === 'fit' ? ['apart'] : []]); // fit: does the avatar cover the person
   await page.goto(url); await page.waitForFunction('window.ready', { timeout: 120000 });
   if (flags.vrm) { await (await page.$('#file')).uploadFile(path.resolve(flags.vrm)); await wait(6); console.log('model:', await page.$eval('#model', e => e.selectedOptions[0].text), await text('status')); }
   if (mode === 'room' || 'phone' in flags) await page.evaluate(wave => {
